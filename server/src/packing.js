@@ -1,0 +1,141 @@
+import AdmZip from "adm-zip";
+import { SaxesParser } from "saxes";
+import barcode from "@zxing/library";
+import PDFDocument from "pdfkit";
+
+function fail(message) {
+  throw Object.assign(new Error(message), { statusCode: 400, publicMessage: message });
+}
+
+// Shopee declares A1 even when the worksheet contains many rows.
+function readRows(buffer) {
+  const zip = new AdmZip(buffer);
+  const sheets = zip.getEntries().filter(e => /^xl\/worksheets\/sheet\d+\.xml$/.test(e.entryName));
+  if (sheets.length !== 1) fail("Use a planilha original de empacotamento da Shopee com uma aba.");
+  const strings = [], rows = [];
+  function parse(entry, shared) {
+    if (!entry || entry.header.size > 8_000_000) fail("Planilha ausente ou muito grande.");
+    const parser = new SaxesParser();
+    let row, cell, value, reading;
+    parser.on("doctype", () => fail("XML inválido."));
+    parser.on("opentag", ({name, attributes}) => {
+      if (name === "row") row = {};
+      if (name === "c") cell = attributes;
+      if (name === "si" || name === "c") value = "";
+      reading = name === "t" || name === "v";
+    });
+    parser.on("text", text => { if (reading) value += text; });
+    parser.on("closetag", ({name}) => {
+      reading = false;
+      if (shared && name === "si") strings.push(value);
+      if (name === "c") row[cell.r.replace(/\d+$/, "")] = cell.t === "s" ? strings[Number(value)] : value;
+      if (name === "row" && Object.values(row).some(Boolean)) rows.push(row);
+    });
+    parser.write(entry.getData().toString("utf8")).close();
+  }
+  const shared = zip.getEntry("xl/sharedStrings.xml");
+  if (shared) parse(shared, true);
+  parse(sheets[0], false);
+  return rows;
+}
+
+export function products(info) {
+  const parts = info.split(/\[\d+\]\s*Product Name:\s*/i);
+  if (parts.shift().trim() || !parts.length) fail("Formato de product_info não reconhecido.");
+  return parts.map(part => {
+    const match = part.match(/^([\s\S]*?);\s*Variation Name:([\s\S]*?);\s*Price:[^;]*;\s*Quantity:\s*(\d+)\s*;\s*SKU Reference No\.:\s*([^;]*)(?:;[\s\S]*)?$/i);
+    if (!match || !match[1].trim() || !Number(match[3])) fail("Produto ou quantidade inválida na planilha.");
+    return { name: match[1].trim(), variation: match[2].trim(), qty: match[3], sku: match[4].trim() || "Sem SKU" };
+  });
+}
+
+function tracking(image) {
+  if (!image) return null;
+  const {width, height, gray} = image;
+  const reader = new barcode.Code128Reader();
+  const codes = new Set();
+  for (let y = 0; y < height; y += Math.max(1, Math.floor(height / 80))) {
+    const row = new barcode.BitArray(width);
+    for (let x = 0; x < width; x++) if (!gray[y * width + x]) row.set(x);
+    try {
+      const code = reader.decodeRow(y, row).getText();
+      if (/^BR[A-Z0-9]{10,20}$/.test(code)) codes.add(code);
+    } catch { /* Most scan lines contain no barcode. */ }
+  }
+  return codes.size === 1 ? [...codes][0] : null;
+}
+
+export function attachPacking(labels, buffer, decode) {
+  let rows;
+  try { rows = readRows(buffer); }
+  catch (e) { if (e.publicMessage) throw e; fail("Não foi possível ler a planilha. Use o Excel original (.xlsx)."); }
+  const header = rows.shift() || {};
+  const key = name => Object.keys(header).find(k => header[k] === name);
+  const track = key("tracking_number"), info = key("product_info");
+  if (!track || !info || !rows.length) fail("A planilha precisa de tracking_number e product_info preenchidos.");
+  const orders = new Map();
+  for (const row of rows) {
+    const code = row[track]?.trim();
+    if (!code || orders.has(code)) fail("Rastreio ausente ou repetido na planilha.");
+    orders.set(code, products(row[info] || ""));
+  }
+  const metrics = new PDFDocument({autoFirstPage:false});
+  for (const [index, label] of labels.entries()) {
+    const code = tracking(decode(label.zpl));
+    if (!code || !orders.has(code)) fail("Etiqueta " + (index+1) + ": rastreio ilegível, repetido ou sem correspondência na planilha.");
+    label.packing = layout(orders.get(code), metrics);
+    label.productFooter = null;
+    orders.delete(code);
+  }
+  if (orders.size) fail("Há " + orders.size + " rastreio(s) na planilha sem etiqueta correspondente.");
+}
+
+// Coordinates in PDF points, shared with the preview. Reserve at most 30 mm.
+function layout(items, doc) {
+  const width = 100 * 72 / 25.4, height = width * 1.5;
+  for (let size = 9; size >= 6; size -= 0.5) {
+    const lines = [];
+    let y = 4;
+    function column(value, x, max, fontSize, bold, badge = false) {
+      if (/[^\x20-\x7e\xa0-\xff\u2010-\u2026]/u.test(value)) fail("Há caracteres não suportados no produto ou SKU.");
+      doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(fontSize);
+      let offset = y;
+      while (value) {
+        let n = 0;
+        while (n < value.length && doc.widthOfString(value.slice(0,n+1)) <= max) n++;
+        if (n < value.length) n = value.lastIndexOf(" ", n) > 0 ? value.lastIndexOf(" ", n) : n;
+        if (!n || offset > 85) return 100;
+        const text = value.slice(0,n);
+        lines.push({x:badge ? x+(30-doc.widthOfString(text))/2 : x,y:offset,text,size:fontSize,bold,badge});
+        value = value.slice(n).trimStart();
+        offset += fontSize * 1.15;
+      }
+      return offset;
+    }
+    for (const item of items) {
+      const start = y;
+      const quantity = column(item.qty+"x", 5, 30, Math.min(size+3,46/(item.qty.length+1)), true, true);
+      const product = column(item.name, 39, width-109, size, false);
+      y = product;
+      if (item.variation) y = column(item.variation, 39, width-109, size, true);
+      const end = y;
+      y = start;
+      const sku = column(item.sku, width-65, 60, size-0.5, true);
+      y = Math.max(quantity, sku, end) + 4;
+      if (y > 85) break;
+    }
+    if (y <= 85) return {width,height,top:height-y,lines};
+  }
+  fail("Lista maior que a área segura do rodapé. Nenhum produto foi cortado. Revise o pedido.");
+}
+
+export function drawPacking(doc, png, {width,height,top,lines}) {
+  doc.image(png,0,0,{fit:[width,top],align:"center",valign:"center"});
+  doc.moveTo(5,top).lineTo(width-5,top).lineWidth(0.7).stroke();
+  for (const line of lines) {
+    if (line.badge) doc.rect(5,top+line.y-1,30,line.size*1.15+2).fill("black");
+    doc.fillColor(line.badge ? "white" : "black");
+    doc.font(line.bold ? "Helvetica-Bold" : "Helvetica").fontSize(line.size)
+      .text(line.text,line.x,top+line.y,{lineBreak:false});
+  }
+}

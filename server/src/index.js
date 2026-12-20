@@ -1,4 +1,5 @@
 import AdmZip from "adm-zip";
+import { attachPacking, drawPacking } from "./packing.js";
 import cors from "cors";
 import express from "express";
 import multer from "multer";
@@ -156,6 +157,7 @@ app.post("/api/preview", upload.array("files", 20), async (req, res) => {
           : null;
 
       previews.push({
+        packing: label.packing,
         globalIndex,
         sourceName: label.sourceName,
         index: label.index,
@@ -239,13 +241,7 @@ app.post("/api/convert-label", upload.array("files", 20), async (req, res) => {
     const payload = buildLabelPayload(req);
     const labelIndex = Math.floor(clampNumber(Number(req.body?.labelIndex ?? 0), 0, payload.labels.length - 1));
     const label = payload.labels[labelIndex];
-    const pdf = await PDFLibDocument.create();
-    const pngBytes = await renderZplToPng(label.zpl, settings);
-    const image = await pdf.embedPng(pngBytes);
-    const page = pdf.addPage([settings.pdfWidth, settings.pdfHeight]);
-    await drawLabelPage(pdf, page, image, settings, label);
-
-    const pdfBytes = await pdf.save();
+    const pdfBytes = await createPdfBytes({ ...payload, labels: [label] }, settings);
     const safeBaseName = payload.baseName.replace(/[^\w.-]+/g, "-");
     const labelNumber = labelIndex + 1;
 
@@ -344,7 +340,8 @@ async function createStreamedPdfBytes(payload, settings) {
             size: [settings.pdfWidth, settings.pdfHeight],
             margin: 0
           });
-          drawStreamedLabelImage(doc, pngBytes, settings);
+          if (label.packing) drawPacking(doc, pngBytes, label.packing);
+          else drawStreamedLabelImage(doc, pngBytes, settings);
         }
 
         doc.end();
@@ -495,8 +492,17 @@ app.get("*", (_req, res) => {
 
 function buildLabelPayload(req) {
   const options = getPayloadOptions(req.body);
+  const packing = req.body?.packing === "true";
+  const files = [...(req.files || [])];
+  const sheet = packing && files.pop();
+  if (packing) {
+    options.mergePackingList = false;
+    if (!sheet || !/\.xlsx$/i.test(sheet.originalname)) {
+      throw Object.assign(new Error(), {statusCode:400, publicMessage:"Selecione a planilha .xlsx."});
+    }
+  }
   const sources = [
-    ...(req.files || []).flatMap(extractSources),
+    ...files.flatMap(extractSources),
     ...extractRawZplSources(req.body?.rawZpl)
   ];
 
@@ -516,6 +522,7 @@ function buildLabelPayload(req) {
     throw error;
   }
 
+  if (packing) attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic);
   const baseName =
     sources.length === 1 && sources[0].name !== "ZPL colado"
       ? sources[0].name.replace(/\.[^.]+$/, "")
@@ -694,6 +701,7 @@ function getPreviewLimit(labels) {
 }
 
 function getConversionSettings(body) {
+  if (body?.packing === "true") body = {pageSize:"10x15"};
   const pageSize = LABEL_PRESETS[body?.pageSize] ? body.pageSize : "10x15";
   const density = ALLOWED_DENSITIES.has(String(body?.density)) ? String(body.density) : "8";
   const rotation = ALLOWED_ROTATIONS.has(String(body?.rotation)) ? Number(body.rotation) : 0;

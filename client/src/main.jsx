@@ -80,7 +80,10 @@ function App() {
   const [files, setFiles] = useState([]);
   const [rawZpl, setRawZpl] = useState("");
   const [mode, setMode] = useState("upload");
-  const [settings, setSettings] = useState(loadStored("zpl-settings", DEFAULT_SETTINGS));
+  const [sheet, setSheet] = useState(null);
+  const packing = mode === "packing";
+  const [savedSettings, setSettings] = useState(loadStored("zpl-settings", DEFAULT_SETTINGS));
+  const settings = packing ? DEFAULT_SETTINGS : savedSettings;
   const [template, setTemplate] = useState(loadStored("zpl-template", DEFAULT_TEMPLATE));
   const [profile, setProfile] = useState(loadStored("zpl-profile", { name: "" }));
   const [history, setHistory] = useState(loadStored("zpl-history", []));
@@ -101,8 +104,8 @@ function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem("zpl-settings", JSON.stringify(settings));
-  }, [settings]);
+    localStorage.setItem("zpl-settings", JSON.stringify(savedSettings));
+  }, [savedSettings]);
 
   useEffect(() => {
     localStorage.setItem("zpl-template", JSON.stringify(template));
@@ -320,6 +323,10 @@ function App() {
   }
 
   async function runRequest(action, endpoint, onSuccess, extraFields = {}) {
+    if (packing && (!sheet || !files.length || files.length > 19)) {
+      setError("Selecione de 1 a 19 arquivos ZPL, TXT ou ZIP e a planilha Excel (.xlsx).");
+      return;
+    }
     if (!hasInput) {
       setError("Envie arquivos ou cole um código ZPL para continuar.");
       return;
@@ -355,7 +362,10 @@ function App() {
   function buildFormData(extraFields = {}) {
     const formData = new FormData();
     files.forEach((item) => formData.append("files", item.file));
-    formData.append("rawZpl", rawZpl);
+    if (packing) {
+      formData.append("files", sheet);
+      formData.append("packing", "true");
+    } else formData.append("rawZpl", rawZpl);
     formData.append("pageSize", settings.pageSize);
     formData.append("density", settings.density);
     formData.append("rotation", settings.rotation);
@@ -373,6 +383,7 @@ function App() {
   }
 
   function clearAll() {
+    setSheet(null);
     setFiles([]);
     setRawZpl("");
     setError("");
@@ -439,7 +450,7 @@ function App() {
                   : "Envie arquivos ou cole o ZPL"}
               </span>
             </div>
-            {hasInput && (
+            {(hasInput || sheet) && (
               <button className="ghost-button" onClick={clearAll}>
                 <Trash2 size={17} aria-hidden="true" />
                 Limpar
@@ -447,18 +458,22 @@ function App() {
             )}
           </div>
 
-          <div className="tabs" role="tablist" aria-label="Tipo de entrada">
-            <button className={mode === "upload" ? "is-selected" : ""} onClick={() => setMode("upload")}>
+          <div className="tabs" role="group" aria-label="Tipo de entrada">
+            <button disabled={!!isWorking} className={mode === "upload" ? "is-selected" : ""} onClick={() => {setMode("upload"); clearOutput(); setError("");}}>
               <UploadCloud size={17} aria-hidden="true" />
               Arquivo
             </button>
-            <button className={mode === "paste" ? "is-selected" : ""} onClick={() => setMode("paste")}>
+            <button disabled={!!isWorking} className={mode === "paste" ? "is-selected" : ""} onClick={() => {setMode("paste"); clearOutput(); setError("");}}>
               <FileText size={17} aria-hidden="true" />
               Colar ZPL
             </button>
+            <button disabled={!!isWorking} className={packing ? "is-selected" : ""}
+              style={{gridColumn:"1 / -1"}} onClick={() => {setMode("packing"); clearOutput(); setError("");}}>
+              <FileText size={17} /> ZPL + Planilha de Empacotamento
+            </button>
           </div>
 
-          {mode === "upload" ? (
+          {mode !== "paste" ? (
             <UploadArea
               inputRef={inputRef}
               files={files}
@@ -479,12 +494,22 @@ function App() {
             />
           )}
 
-          <SettingsPanel
+          {packing ? (
+            <section className="options-panel">
+              <label>Lista de empacotamento Shopee (.xlsx)
+                <input type="file" accept=".xlsx" disabled={!!isWorking} key={sheet ? "selected" : "empty"}
+                  hidden={!!sheet}
+                  onChange={event => {setSheet(event.target.files[0]); clearOutput(); setError("");}} />
+              </label>
+              {sheet && <FileItem item={{file:sheet}} onRemove={() => {setSheet(null); clearOutput();}} />}
+              <span>10 × 15 cm · Quantidade · Produto e variação · SKU</span>
+            </section>
+          ) : <SettingsPanel
             settings={settings}
             template={template}
             updateSetting={updateSetting}
             updateTemplate={updateTemplate}
-          />
+          />}
 
           {error && <p className="message error">{error}</p>}
 
@@ -907,6 +932,19 @@ function PreviewPanel({ previews, total, limit, onSelect }) {
 }
 
 function PreviewImage({ preview, index }) {
+  if (preview.packing) {
+    const {width,height,top,lines} = preview.packing;
+    return <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`Etiqueta ${index+1}`}
+      style={{width:"100%",maxHeight:"68vh",background:"white",display:"block"}}>
+      <image href={preview.image} width={width} height={top} />
+      <path d={`M5 ${top} H${width-5}`} stroke="black" strokeWidth=".7"/>
+      {lines.map((l,i) => <g key={i}>
+        {l.badge && <rect x="5" y={top+l.y-1} width="30" height={l.size*1.15+2} />}
+        <text x={l.x} y={top+l.y+l.size*.72} fill={l.badge?"white":"black"}
+          fontFamily="Helvetica, Arial" fontSize={l.size} fontWeight={l.bold?700:400}>{l.text}</text>
+      </g>)}
+    </svg>;
+  }
   if (!preview.productFooter?.lines?.length && !preview.productFooterImage) {
     return <img src={preview.image} alt={`Etiqueta ${index + 1}`} />;
   }
