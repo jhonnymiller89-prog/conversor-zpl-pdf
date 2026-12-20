@@ -515,7 +515,11 @@ function buildLabelPayload(req) {
     throw error;
   }
 
-  const labels = sources.flatMap((source) => normalizeSourceLabels(source, options));
+  const labels = sources.flatMap((source) => {
+    const printable = normalizeSourceLabels(source, options);
+    source.labelsCount = printable.length;
+    return printable;
+  });
 
   if (labels.length === 0) {
     const error = new Error("Nenhuma etiqueta ZPL válida foi encontrada.");
@@ -564,8 +568,7 @@ function extractRawZplSources(rawZpl) {
   return [
     {
       name: "ZPL colado",
-      content: String(rawZpl),
-      labelsCount: countLabelBlocks(String(rawZpl))
+      content: String(rawZpl)
     }
   ];
 }
@@ -584,8 +587,7 @@ function extractSources(file) {
         const content = entry.getData().toString("utf8");
         return {
           name: entry.entryName,
-          content,
-          labelsCount: countLabelBlocks(content)
+          content
         };
       });
   }
@@ -601,8 +603,7 @@ function extractSources(file) {
   return [
     {
       name: originalName,
-      content,
-      labelsCount: countLabelBlocks(content)
+      content
     }
   ];
 }
@@ -669,10 +670,6 @@ function shouldMergePairedChecklist(source, entries) {
   return /(lista|list|checklist|packing|produto|pedido|romaneio|separacao|separação)/i.test(source.name);
 }
 
-function countLabelBlocks(content) {
-  return (content.match(/\^XA[\s\S]*?\^XZ/gim) || []).length;
-}
-
 function isPrintableLabel(label) {
   const withoutWhitespace = label.replace(/\s+/g, "");
   const deletesResource = /\^ID/i.test(withoutWhitespace);
@@ -688,7 +685,7 @@ function buildWarnings(sources, labels) {
   const emptySources = sources.filter((source) => source.labelsCount === 0);
 
   if (emptySources.length) {
-    warnings.push(`${emptySources.length} origem(ns) não tinham blocos ^XA/^XZ.`);
+    warnings.push(`${emptySources.length} origem(ns) sem etiquetas imprimíveis.`);
   }
 
   if (labels.length > 100) {
