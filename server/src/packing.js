@@ -136,12 +136,18 @@ export function attachPacking(labels, buffer, decode) {
     orders.delete(code);
   }
   if (orders.size) fail("Há " + orders.size + " rastreio(s) na planilha sem etiqueta correspondente.");
+  const groups = [];
   packingOrder(entries).forEach((entry, index) => {
+    if (entry.position === 1) {
+      const {group, page, count, units, items} = entry;
+      groups.push({group, page, count, units, items});
+    }
     const {label} = entry;
     label.packing = layout(entry, metrics);
     labels[index] = label;
     label.index = index + 1;
   });
+  return groups;
 }
 
 // Coordinates in PDF points, shared with the preview. Reserve at most 30 mm.

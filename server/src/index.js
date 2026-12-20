@@ -1,5 +1,6 @@
 import AdmZip from "adm-zip";
 import { attachPacking, drawPacking } from "./packing.js";
+import { drawReport } from "./report.js";
 import cors from "cors";
 import express from "express";
 import multer from "multer";
@@ -241,7 +242,7 @@ app.post("/api/convert-label", upload.array("files", 20), async (req, res) => {
     const payload = buildLabelPayload(req);
     const labelIndex = Math.floor(clampNumber(Number(req.body?.labelIndex ?? 0), 0, payload.labels.length - 1));
     const label = payload.labels[labelIndex];
-    const pdfBytes = await createPdfBytes({ ...payload, labels: [label] }, settings);
+    const pdfBytes = await createPdfBytes({ ...payload, labels: [label], report: null }, settings);
     const safeBaseName = payload.baseName.replace(/[^\w.-]+/g, "-");
     const labelNumber = labelIndex + 1;
 
@@ -344,6 +345,7 @@ async function createStreamedPdfBytes(payload, settings) {
           else drawStreamedLabelImage(doc, pngBytes, settings);
         }
 
+        if (payload.report) drawReport(doc, payload.report, settings);
         doc.end();
       } catch (error) {
         reject(error);
@@ -522,7 +524,7 @@ function buildLabelPayload(req) {
     throw error;
   }
 
-  if (packing) attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic);
+  const groups = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic) : null;
   const baseName =
     sources.length === 1 && sources[0].name !== "ZPL colado"
       ? sources[0].name.replace(/\.[^.]+$/, "")
@@ -530,6 +532,7 @@ function buildLabelPayload(req) {
 
   return {
     baseName,
+    report: req.body?.includeReport === "false" ? null : groups,
     labels,
     sources,
     warnings: buildWarnings(sources, labels)

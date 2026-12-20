@@ -81,6 +81,7 @@ function App() {
   const [rawZpl, setRawZpl] = useState("");
   const [mode, setMode] = useState("upload");
   const [sheet, setSheet] = useState(null);
+  const [includeReport, setIncludeReport] = useState(true);
   const packing = mode === "packing";
   const [savedSettings, setSettings] = useState(loadStored("zpl-settings", DEFAULT_SETTINGS));
   const settings = packing ? DEFAULT_SETTINGS : savedSettings;
@@ -365,6 +366,7 @@ function App() {
     if (packing) {
       formData.append("files", sheet);
       formData.append("packing", "true");
+      formData.append("includeReport", String(includeReport));
     } else formData.append("rawZpl", rawZpl);
     formData.append("pageSize", settings.pageSize);
     formData.append("density", settings.density);
@@ -503,6 +505,11 @@ function App() {
               </label>
               {sheet && <FileItem item={{file:sheet}} onRemove={() => {setSheet(null); clearOutput();}} />}
               <span>10 × 15 cm · Quantidade · Produto e variação · SKU</span>
+              <label style={{display:"flex",alignItems:"center",gap:8}}>
+                <input type="checkbox" checked={includeReport} disabled={!!isWorking}
+                  onChange={event => {setIncludeReport(event.target.checked); setResult(null);}} />
+                Incluir relatório de separação no final do PDF
+              </label>
             </section>
           ) : <SettingsPanel
             settings={settings}
