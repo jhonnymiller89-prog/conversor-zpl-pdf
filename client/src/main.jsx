@@ -938,6 +938,7 @@ function PreviewImage({ preview, index }) {
       style={{width:"100%",maxHeight:"68vh",background:"white",display:"block"}}>
       <image href={preview.image} width={width} height={top} />
       <path d={`M5 ${top} H${width-5}`} stroke="black" strokeWidth=".7"/>
+      <path d={`M5 ${top+12} H${width-5}`} stroke="black" strokeWidth=".5"/>
       {lines.map((l,i) => <g key={i}>
         {l.badge && <rect x="5" y={top+l.y-1} width="30" height={l.size*1.15+2} />}
         <text x={l.x} y={top+l.y+l.size*.72} fill={l.badge?"white":"black"}

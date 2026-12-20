@@ -65,6 +65,52 @@ function tracking(image) {
   return codes.size === 1 ? [...codes][0] : null;
 }
 
+function packingGroups(entries) {
+  const families = new Map();
+  const last = [];
+  for (const {label, items} of entries) {
+    const quantities = new Map();
+    for (const {sku, name, variation, qty} of items) {
+      const id = JSON.stringify([sku === "Sem SKU" ? ["name", name] : ["sku", sku], variation]);
+      quantities.set(id, (quantities.get(id) || 0) + Number(qty));
+    }
+    // Canonicalize only the key: preserve the printed product order.
+    const ids = [...quantities.keys()].sort();
+    const key = JSON.stringify(ids);
+    if (!families.has(key)) families.set(key, {multiple: ids.length > 1, groups: new Map()});
+    const {groups} = families.get(key);
+    const amounts = JSON.stringify(ids.map(id => quantities.get(id)));
+    if (!groups.has(amounts)) groups.set(amounts, []);
+    groups.get(amounts).push({label, items});
+  }
+
+  const ranked = [];
+  for (const {multiple, groups} of families.values()) {
+    const block = { groups: [], count: 0 };
+    for (const group of [...groups.values()].sort((a,b) => b.length - a.length)) {
+      if (multiple && group.length === 1) last.push(group);
+      else {
+        block.groups.push(group);
+        block.count += group.length;
+      }
+    }
+    if (block.count) ranked.push(block);
+  }
+  return ranked.sort((a,b) => b.count - a.count).flatMap(block => block.groups).concat(last);
+}
+
+export function packingOrder(entries) {
+  let page = 0;
+  return packingGroups(entries).flatMap((group, index) => {
+    const units = group.reduce((sum, entry) =>
+      entry.items.reduce((total, item) => total + Number(item.qty), sum), 0);
+    return group.map((entry, position) => ({
+      ...entry, page: ++page, total: entries.length, group: index + 1,
+      position: position + 1, count: group.length, units
+    }));
+  });
+}
+
 export function attachPacking(labels, buffer, decode) {
   let rows;
   try { rows = readRows(buffer); }
@@ -80,22 +126,46 @@ export function attachPacking(labels, buffer, decode) {
     orders.set(code, products(row[info] || ""));
   }
   const metrics = new PDFDocument({autoFirstPage:false});
+  const entries = [];
   for (const [index, label] of labels.entries()) {
     const code = tracking(decode(label.zpl));
     if (!code || !orders.has(code)) fail("Etiqueta " + (index+1) + ": rastreio ilegível, repetido ou sem correspondência na planilha.");
-    label.packing = layout(orders.get(code), metrics);
+    const items = orders.get(code);
+    entries.push({label, items});
     label.productFooter = null;
     orders.delete(code);
   }
   if (orders.size) fail("Há " + orders.size + " rastreio(s) na planilha sem etiqueta correspondente.");
+  packingOrder(entries).forEach((entry, index) => {
+    const {label} = entry;
+    label.packing = layout(entry, metrics);
+    labels[index] = label;
+    label.index = index + 1;
+  });
 }
 
 // Coordinates in PDF points, shared with the preview. Reserve at most 30 mm.
-function layout(items, doc) {
+function layout({items, page, total, group, position, count, units}, doc) {
   const width = 100 * 72 / 25.4, height = width * 1.5;
+  const pad = n => String(n).padStart(2, "0");
+  const titles = [
+    `ETIQUETA ${pad(page)}/${pad(total)}`,
+    `GRUPO ${pad(group)}  |  ${pad(position)}/${pad(count)}`,
+    `SEPARAR: ${units} ${units === 1 ? "UNIDADE" : "UNIDADES"}`
+  ];
+  doc.font("Helvetica-Bold").fontSize(8);
+  const lengths = titles.map(text => doc.widthOfString(text));
+  const scale = Math.min(1, (width - 22) / lengths.reduce((a,b) => a+b));
+  const gap = (width - 10 - lengths.reduce((a,b) => a+b) * scale) / 2;
+  let x = 5;
+  const header = titles.map((text,i) => {
+    const line = {text, x, y:3, size:8*scale, bold:true};
+    x += lengths[i]*scale + gap;
+    return line;
+  });
   for (let size = 9; size >= 6; size -= 0.5) {
-    const lines = [];
-    let y = 4;
+    const lines = [...header];
+    let y = 17;
     function column(value, x, max, fontSize, bold, badge = false) {
       if (/[^\x20-\x7e\xa0-\xff\u2010-\u2026]/u.test(value)) fail("Há caracteres não suportados no produto ou SKU.");
       doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(fontSize);
@@ -121,7 +191,7 @@ function layout(items, doc) {
       const end = y;
       y = start;
       const sku = column(item.sku, width-65, 60, size-0.5, true);
-      y = Math.max(quantity, sku, end) + 4;
+      y = Math.max(quantity, sku, end) + (size <= 6.5 ? 3 : 4);
       if (y > 85) break;
     }
     if (y <= 85) return {width,height,top:height-y,lines};
@@ -132,6 +202,7 @@ function layout(items, doc) {
 export function drawPacking(doc, png, {width,height,top,lines}) {
   doc.image(png,0,0,{fit:[width,top],align:"center",valign:"center"});
   doc.moveTo(5,top).lineTo(width-5,top).lineWidth(0.7).stroke();
+  doc.moveTo(5,top+12).lineTo(width-5,top+12).lineWidth(0.5).stroke();
   for (const line of lines) {
     if (line.badge) doc.rect(5,top+line.y-1,30,line.size*1.15+2).fill("black");
     doc.fillColor(line.badge ? "white" : "black");
