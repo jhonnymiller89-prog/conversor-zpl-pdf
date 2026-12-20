@@ -293,18 +293,37 @@ function createConversionJob(payload, settings) {
   return job;
 }
 
+// Keep the vertical caption outside the carrier image, using existing whitespace first.
+const OP_GUTTER = 16;
+const OP_SIZE = 8;
+
+function operatorCaption(operator, now) {
+  const options = {timeZone:"America/Sao_Paulo"};
+  const date = now.toLocaleDateString("pt-BR", {...options,day:"2-digit",month:"2-digit"});
+  const time = now.toLocaleTimeString("pt-BR", {...options,hour:"2-digit",minute:"2-digit"});
+  return `OP: ${operator} | ${date} | ${time}`;
+}
+
 async function createPdfBytes(payload, settings) {
+  const now = new Date();
+  const caption = operatorCaption(payload.operator, now);
   if (canUseStreamedPdf(payload, settings)) {
-    return createStreamedPdfBytes(payload, settings);
+    return createStreamedPdfBytes(payload, settings, caption, now);
   }
 
   const pdf = await PDFLibDocument.create();
+  const font = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const size = Math.min(OP_SIZE, settings.pdfHeight * 0.55 / font.widthOfTextAtSize(caption, 1));
 
   for (const label of payload.labels) {
     const pngBytes = await renderZplToPng(label.zpl, settings);
     const image = await pdf.embedPng(pngBytes);
     const page = pdf.addPage([settings.pdfWidth, settings.pdfHeight]);
     await drawLabelPage(pdf, page, image, settings, label);
+    page.drawText(caption, {
+      x: 9 + size * 0.35, y: (settings.pdfHeight - font.widthOfTextAtSize(caption, size)) / 2,
+      rotate: degrees(90), font, size
+    });
   }
 
   return Buffer.from(await pdf.save());
@@ -321,7 +340,7 @@ function canUseStreamedPdf(payload, settings) {
   );
 }
 
-async function createStreamedPdfBytes(payload, settings) {
+async function createStreamedPdfBytes(payload, settings, caption, now) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     const doc = new PDFKitDocument({
@@ -342,14 +361,18 @@ async function createStreamedPdfBytes(payload, settings) {
             size: [settings.pdfWidth, settings.pdfHeight],
             margin: 0
           });
-          if (label.packing) drawPacking(doc, pngBytes, label.packing);
+          if (label.packing) drawPacking(doc, pngBytes, label.packing, OP_GUTTER);
           else drawStreamedLabelImage(doc, pngBytes, settings);
+          doc.save().translate(9, settings.pdfHeight / 2).rotate(-90).fillColor("black")
+            .font("Helvetica-Bold").fontSize(1);
+          doc.fontSize(Math.min(OP_SIZE, settings.pdfHeight * 0.55 / doc.widthOfString(caption)));
+          doc.text(caption, -doc.widthOfString(caption)/2, -doc.currentLineHeight()/2, {lineBreak:false});
+          doc.restore();
         }
 
         if (payload.report) {
-          const now = new Date();
           for (const store of payload.stores) {
-            drawReport(doc, payload.report.filter(g => g.storeId === store.id), settings, store, now);
+            drawReport(doc, payload.report.filter(g => g.storeId === store.id), settings, store, payload.operator, now);
           }
         }
         doc.end();
@@ -365,14 +388,14 @@ function drawStreamedLabelImage(doc, imageBytes, settings) {
   const pageWidth = settings.pdfWidth;
   const pageHeight = settings.pdfHeight;
   const margin = settings.marginPoints;
-  const targetWidth = Math.max(pageWidth - margin * 2, 1);
+  const targetWidth = Math.max(pageWidth - margin - Math.max(margin, OP_GUTTER), 1);
   const targetHeight = Math.max(pageHeight - margin * 2, 1);
   const fitScale = Math.min(targetWidth / embeddedImage.width, targetHeight / embeddedImage.height);
   const fillScale = Math.max(targetWidth / embeddedImage.width, targetHeight / embeddedImage.height);
-  const scale = settings.scaleMode === "fill" ? fillScale : fitScale;
+  const scale = Math.min(settings.scaleMode === "fill" ? fillScale : fitScale, targetWidth / embeddedImage.width);
   const drawWidth = embeddedImage.width * scale;
   const drawHeight = embeddedImage.height * scale;
-  const left = margin + (targetWidth - drawWidth) / 2;
+  const left = Math.max(OP_GUTTER, (pageWidth - drawWidth) / 2);
   const top = margin + (targetHeight - drawHeight) / 2;
 
   doc.image(Buffer.from(imageBytes), left, top, {
@@ -499,6 +522,14 @@ app.get("*", (_req, res) => {
 });
 
 async function buildLabelPayload(req) {
+  let operator;
+  if (req.path === "/api/convert" || req.path === "/api/convert-label") {
+    operator = typeof req.body.operator === "string" ? req.body.operator.trim().normalize("NFC").toUpperCase() : "";
+    if (!/^[A-ZÀ-ÖØ-Þ][A-ZÀ-ÖØ-Þ0-9 .'-]{0,23}$/.test(operator)) {
+      const message = "Selecione um operador válido para gerar o PDF.";
+      throw Object.assign(new Error(message), {statusCode:400, publicMessage:message});
+    }
+  }
   const options = getPayloadOptions(req.body);
   const packing = req.body?.packing === "true";
   const files = [...(req.files || [])];
@@ -551,7 +582,7 @@ async function buildLabelPayload(req) {
 
   return {
     baseName,
-    report, stores,
+    report, stores, operator,
     labels,
     sources,
     warnings: buildWarnings(sources, labels)
@@ -798,17 +829,18 @@ function drawLabelImage(page, image, settings, area) {
   const rotated = settings.rotation === 90 || settings.rotation === 270;
   const imageBoxWidth = rotated ? sourceHeight : sourceWidth;
   const imageBoxHeight = rotated ? sourceWidth : sourceHeight;
-  const targetWidth = Math.max(Math.min(areaWidth, contentWidth), 1);
+  const leftLimit = Math.max(OP_GUTTER, margin + areaX);
+  const targetWidth = Math.max(Math.min(areaWidth, contentWidth, pageWidth - margin - leftLimit), 1);
   const targetHeight = Math.max(Math.min(areaHeight, contentHeight), 1);
   const fitScale = Math.min(targetWidth / imageBoxWidth, targetHeight / imageBoxHeight);
   const fillScale = Math.max(targetWidth / imageBoxWidth, targetHeight / imageBoxHeight);
   const selectedScaleMode = area ? "fit" : settings.scaleMode;
-  const scale = selectedScaleMode === "original" ? fitScale : selectedScaleMode === "fill" ? fillScale : fitScale;
+  const scale = Math.min(selectedScaleMode === "fill" ? fillScale : fitScale, targetWidth / imageBoxWidth);
   const drawWidth = sourceWidth * scale;
   const drawHeight = sourceHeight * scale;
   const boxWidth = imageBoxWidth * scale;
   const boxHeight = imageBoxHeight * scale;
-  const left = margin + areaX + (targetWidth - boxWidth) / 2;
+  const left = Math.max(leftLimit, margin + areaX + (Math.min(areaWidth, contentWidth) - boxWidth) / 2);
   const bottom = pageHeight - margin - areaY - targetHeight + (targetHeight - boxHeight) / 2;
 
   if (settings.rotation === 90) {

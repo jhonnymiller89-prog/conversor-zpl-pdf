@@ -970,3 +970,21 @@ input[type="range"] {
 .report-store img { width: min(100%, 470px); }
 .report-store label { display: grid; gap: 4px; min-width: 0; }
 .report-store input { min-width: 0; width: 100%; }
+.op-dialog {
+  width: min(410px, 94vw);
+  max-height: 92dvh;
+  border: 1px solid var(--jm-border);
+  border-radius: 8px;
+  padding: 20px;
+  color: var(--jm-text);
+}
+.op-dialog::backdrop { background: rgb(30 19 21 / 52%); }
+.op-dialog[open], .op-dialog form { display: grid; gap: 16px; }
+.op-dialog h2 { margin: 0; font-size: 20px; }
+.op-row { display: flex; align-items: center; gap: 8px; }
+.op-list .op-row { border-bottom: 1px solid var(--jm-border); padding: 5px 0; }
+.op-list label { flex: 1; display: flex; align-items: center; padding: 12px 4px; cursor: pointer; overflow-wrap: anywhere; min-width: 0; }
+.op-list label:has(:checked), .op-dialog [role="alert"] { color: var(--jm-primary); }
+.op-list input[type="radio"] { width: 18px; height: 18px; flex: none; accent-color: var(--jm-primary); margin: 0 8px 0 0; }
+.op-row .icon-button { flex: none; }
+.op-dialog .primary-button:disabled { opacity: .5; cursor: not-allowed; }

@@ -10,6 +10,7 @@ import {
   LoaderCircle,
   LockKeyhole,
   LogOut,
+  Pencil,
   Plus,
   RotateCw,
   Settings2,
@@ -95,6 +96,7 @@ function App() {
   const [analysis, setAnalysis] = useState(null);
   const [previews, setPreviews] = useState([]);
   const [selectedPreview, setSelectedPreview] = useState(null);
+  const [printRequest, setPrintRequest] = useState(null);
   const [result, setResult] = useState(null);
 
   const totalSize = useMemo(() => files.reduce((sum, item) => sum + item.file.size, 0), [files]);
@@ -227,19 +229,19 @@ function App() {
     });
   }
 
-  async function convertInput() {
+  async function convertInput(operator) {
     await runRequest("convert", "/api/convert", async (response) => {
       if (response.status === 202) {
         const payload = await response.json();
-        await waitForConversionJob(payload.jobId);
+        await waitForConversionJob(payload.jobId, operator);
         return;
       }
 
-      await savePdfResponse(response);
-    });
+      await savePdfResponse(response, operator);
+    }, { operator });
   }
 
-  async function convertSinglePreview(preview) {
+  async function convertSinglePreview(preview, operator) {
     await runRequest("convert-single", "/api/convert-label", async (response) => {
       const blob = await response.blob();
       const downloadUrl = URL.createObjectURL(blob);
@@ -247,6 +249,7 @@ function App() {
       const nextResult = {
         url: downloadUrl,
         labelCount: "1",
+        operator,
         sourceCount: "1",
         pageSize: response.headers.get("X-Page-Size") || currentPageSizeLabel(),
         name: `${preview.sourceName.replace(/\.[^.]+$/, "").replace(/[^\w.-]+/g, "-")}-etiqueta-${labelNumber}-${settings.pageSize}.pdf`,
@@ -259,10 +262,10 @@ function App() {
       setResult(nextResult);
       setHistory((current) => [nextResult, ...current].slice(0, 10));
       triggerDownload(nextResult.url, nextResult.name);
-    }, { labelIndex: String(preview.globalIndex) });
+    }, { labelIndex: String(preview.globalIndex), operator });
   }
 
-  async function waitForConversionJob(jobId) {
+  async function waitForConversionJob(jobId, operator) {
     if (!jobId) throw new Error("Não foi possível iniciar a conversão do arquivo grande.");
 
     for (let attempt = 0; attempt < 180; attempt += 1) {
@@ -293,14 +296,14 @@ function App() {
         throw new Error(downloadPayload?.error || "O PDF ficou pronto, mas não foi possível baixar.");
       }
 
-      await savePdfResponse(downloadResponse);
+      await savePdfResponse(downloadResponse, operator);
       return;
     }
 
     throw new Error("A conversão demorou mais que o esperado. Tente novamente em instantes.");
   }
 
-  async function savePdfResponse(response) {
+  async function savePdfResponse(response, operator) {
     const blob = await response.blob();
     const downloadUrl = URL.createObjectURL(blob);
     const labelCount = response.headers.get("X-Label-Count") || "1";
@@ -309,6 +312,7 @@ function App() {
     const nextResult = {
       url: downloadUrl,
       labelCount,
+      operator,
       sourceCount,
       pageSize: finalPageSize,
       name: buildDownloadName(),
@@ -578,7 +582,7 @@ function App() {
               {isWorking === "preview" ? <LoaderCircle className="spin" size={19} /> : <Eye size={19} />}
               Pré-visualizar
             </button>
-            <button className="primary-button" onClick={convertInput} disabled={!!isWorking || !hasInput}>
+            <button className="primary-button" onClick={() => setPrintRequest({})} disabled={!!isWorking || !hasInput}>
               {isWorking === "convert" ? (
                 <>
                   <LoaderCircle className="spin" size={20} aria-hidden="true" />
@@ -605,11 +609,16 @@ function App() {
       {selectedPreview && (
         <PreviewModal
           preview={selectedPreview}
-          isGenerating={isWorking === "convert-single"}
+          isGenerating={!!isWorking}
           onClose={() => setSelectedPreview(null)}
-          onDownload={() => convertSinglePreview(selectedPreview)}
+          onDownload={() => setPrintRequest({preview:selectedPreview})}
         />
       )}
+      {printRequest && <OperatorDialog onCancel={() => setPrintRequest(null)} onConfirm={operator => {
+        setPrintRequest(null);
+        if (printRequest.preview) convertSinglePreview(printRequest.preview, operator);
+        else convertInput(operator);
+      }} />}
     </main>
   );
 }
@@ -1050,6 +1059,77 @@ function PreviewModal({ preview, isGenerating, onClose, onDownload }) {
   );
 }
 
+function OperatorDialog({onCancel, onConfirm}) {
+  const dialog = useRef(null);
+  const [names, setNames] = useState(() => loadStored("jm-operators", ["JOÃO","PEDRO","MILLER","RODRIGO"]));
+  const [selected, select] = useState("");
+  const [editing, edit] = useState(null);
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+
+  function changeEditor(name) {
+    edit(name);
+    setDraft(name || "");
+    select("");
+    setError("");
+  }
+
+  function persist(next) {
+    try {
+      localStorage.setItem("jm-operators", JSON.stringify(next));
+    } catch {
+      setError("Não foi possível salvar os operadores neste navegador.");
+      return;
+    }
+    setNames(next);
+    changeEditor(null);
+  }
+
+  function save(event) {
+    event.preventDefault();
+    const name = draft.trim().normalize("NFC").replace(/ +/g," ").toUpperCase();
+    if (!/^[A-ZÀ-ÖØ-Þ][A-ZÀ-ÖØ-Þ0-9 .'-]{0,23}$/.test(name)) {
+      return setError("Comece com uma letra e use até 24 caracteres.");
+    }
+    if (names.includes(name) && name !== editing) return setError("Operador já cadastrado.");
+    persist(editing ? names.map(n => n === editing ? name : n) : [...names,name]);
+  }
+
+  return <dialog className="op-dialog" ref={dialog} aria-labelledby="op-heading" onCancel={onCancel}>
+    <div className="op-row">
+      <h2 id="op-heading">Quem vai imprimir?</h2>
+      <button className="icon-button" aria-label="Fechar" title="Fechar" onClick={onCancel}><X size={18}/></button>
+    </div>
+    {editing !== null ? <form onSubmit={save}>
+      <label>{editing ? "Editar operador" : "Novo operador"}
+        <input autoFocus required maxLength={24} value={draft} onChange={e => setDraft(e.target.value)}/>
+      </label>
+      <div className="op-row">
+        <button type="button" className="ghost-button" onClick={() => changeEditor(null)}>Cancelar</button>
+        <button className="primary-button" type="submit">Salvar</button>
+      </div>
+    </form> : <>
+      <div className="op-list">
+        {names.map(name => <div className="op-row" key={name}>
+          <label><input type="radio" name="operator" checked={selected === name} onChange={() => select(name)}/>{name}</label>
+          <button className="icon-button" title={"Editar "+name} aria-label={"Editar "+name} onClick={() => changeEditor(name)}><Pencil size={16}/></button>
+          <button className="icon-button" title={"Excluir "+name} aria-label={"Excluir "+name} onClick={() => {
+            if (window.confirm("Excluir "+name+" deste navegador?")) persist(names.filter(n => n !== name));
+          }}><Trash2 size={16}/></button>
+        </div>)}
+      </div>
+      <button className="ghost-button" onClick={() => changeEditor("")}><Plus size={17}/>Novo operador</button>
+      <button className="primary-button" disabled={!selected} onClick={() => onConfirm(selected)}>Confirmar e gerar PDF</button>
+    </>}
+    {error && <p role="alert">{error}</p>}
+  </dialog>;
+}
+
 function LocalPanel({ profile, setProfile, history, setHistory }) {
   return (
     <section className="local-panel" aria-label="Painel local">
@@ -1075,7 +1155,7 @@ function LocalPanel({ profile, setProfile, history, setHistory }) {
             <a key={`${item.createdAt}-${item.name}`} href={item.url} download={item.name}>
               <span>{item.name}</span>
               <small>
-                {item.labelCount} etiqueta(s) - {item.createdAt}
+                {item.operator && "OP: " + item.operator + " · "}{item.labelCount} etiqueta(s) - {item.createdAt}
               </small>
             </a>
           ))}

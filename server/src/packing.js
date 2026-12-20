@@ -207,8 +207,11 @@ function layout({items, page, total, group, position, count, units}, doc) {
   fail("Lista maior que a área segura do rodapé. Nenhum produto foi cortado. Revise o pedido.");
 }
 
-export function drawPacking(doc, png, {width,height,top,lines}) {
-  doc.image(png,0,0,{fit:[width,top],align:"center",valign:"center"});
+export function drawPacking(doc, png, {width,height,top,lines}, gutter) {
+  const image = doc.openImage(png);
+  const w = Math.min(width - gutter, top * image.width / image.height);
+  const h = w * image.height / image.width;
+  doc.image(image, Math.max(gutter, (width-w)/2), (top-h)/2, {width:w});
   doc.moveTo(5,top).lineTo(width-5,top).lineWidth(0.7).stroke();
   doc.moveTo(5,top+12).lineTo(width-5,top+12).lineWidth(0.5).stroke();
   for (const line of lines) {

@@ -1,9 +1,9 @@
 const bold = "Helvetica-Bold";
 const regular = "Helvetica";
 
-export function drawReport(doc, groups, {pdfWidth: width, pdfHeight: height}, store, now = new Date()) {
+export function drawReport(doc, groups, {pdfWidth: width, pdfHeight: height}, store, operator, now = new Date()) {
   const stamp = now.toLocaleString("pt-BR", {
-    timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short"
+    timeZone: "America/Sao_Paulo", day:"2-digit", month:"2-digit", hour:"2-digit", minute:"2-digit"
   });
   const orders = groups.reduce((sum, g) => sum + g.count, 0);
   const units = groups.reduce((sum, g) => sum + g.units, 0);
@@ -51,7 +51,9 @@ export function drawReport(doc, groups, {pdfWidth: width, pdfHeight: height}, st
     const market = "Marketplace: " + store.marketplace;
     text(title, left, 43, Math.min(11,(right-left)/font(1,bold).widthOfString(title)), bold);
     text(market, left, 59, Math.min(8,119/font(1,bold).widthOfString(market)), bold);
-    text("Gerado em " + stamp + "  |  Brasília", 136, 59, 7.5);
+    const op = "OP: " + operator;
+    text(op, 136, 59, Math.min(9,83/font(1,bold).widthOfString(op)), bold);
+    text(stamp, right-font(8).widthOfString(stamp), 59, 8);
     rule(72,1);
     text("GRUPO", left, 80, 7, bold);
     text("PRODUTO / VARIAÇÃO / SKU", 50, 80, 7, bold);
