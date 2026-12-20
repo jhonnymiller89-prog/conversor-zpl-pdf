@@ -959,3 +959,14 @@ input[type="range"] {
     min-height: 188px;
   }
 }
+.report-store {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid #ddd;
+}
+.report-store > :not(label) { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.report-store img { width: min(100%, 470px); }
+.report-store label { display: grid; gap: 4px; min-width: 0; }
+.report-store input { min-width: 0; width: 100%; }

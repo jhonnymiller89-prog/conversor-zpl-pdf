@@ -1,6 +1,7 @@
 import AdmZip from "adm-zip";
 import { attachPacking, drawPacking } from "./packing.js";
 import { drawReport } from "./report.js";
+import { identifyStore, readStores } from "./stores.js";
 import cors from "cors";
 import express from "express";
 import multer from "multer";
@@ -130,7 +131,7 @@ app.use("/api", requireAuth);
 
 app.post("/api/analyze", upload.array("files", 20), async (req, res) => {
   try {
-    const payload = buildLabelPayload(req);
+    const payload = await buildLabelPayload(req);
     res.json(toAnalysis(payload));
   } catch (error) {
     sendError(res, error);
@@ -140,7 +141,7 @@ app.post("/api/analyze", upload.array("files", 20), async (req, res) => {
 app.post("/api/preview", upload.array("files", 20), async (req, res) => {
   try {
     const settings = getConversionSettings(req.body);
-    const payload = buildLabelPayload(req);
+    const payload = await buildLabelPayload(req);
     const previewLimit = getPreviewLimit(payload.labels);
     const labelsToPreview = payload.labels.slice(0, previewLimit);
     const previews = [];
@@ -183,7 +184,7 @@ app.post("/api/preview", upload.array("files", 20), async (req, res) => {
 app.post("/api/convert", upload.array("files", 20), async (req, res) => {
   try {
     const settings = getConversionSettings(req.body);
-    const payload = buildLabelPayload(req);
+    const payload = await buildLabelPayload(req);
 
     if (payload.labels.length >= ASYNC_CONVERT_LABEL_THRESHOLD) {
       const job = createConversionJob(payload, settings);
@@ -239,7 +240,7 @@ app.get("/api/convert-jobs/:jobId/download", (req, res) => {
 app.post("/api/convert-label", upload.array("files", 20), async (req, res) => {
   try {
     const settings = getConversionSettings(req.body);
-    const payload = buildLabelPayload(req);
+    const payload = await buildLabelPayload(req);
     const labelIndex = Math.floor(clampNumber(Number(req.body?.labelIndex ?? 0), 0, payload.labels.length - 1));
     const label = payload.labels[labelIndex];
     const pdfBytes = await createPdfBytes({ ...payload, labels: [label], report: null }, settings);
@@ -345,7 +346,12 @@ async function createStreamedPdfBytes(payload, settings) {
           else drawStreamedLabelImage(doc, pngBytes, settings);
         }
 
-        if (payload.report) drawReport(doc, payload.report, settings);
+        if (payload.report) {
+          const now = new Date();
+          for (const store of payload.stores) {
+            drawReport(doc, payload.report.filter(g => g.storeId === store.id), settings, store, now);
+          }
+        }
         doc.end();
       } catch (error) {
         reject(error);
@@ -492,7 +498,7 @@ app.get("*", (_req, res) => {
   res.sendFile(path.join(clientDistPath, "index.html"));
 });
 
-function buildLabelPayload(req) {
+async function buildLabelPayload(req) {
   const options = getPayloadOptions(req.body);
   const packing = req.body?.packing === "true";
   const files = [...(req.files || [])];
@@ -515,8 +521,9 @@ function buildLabelPayload(req) {
     throw error;
   }
 
-  const labels = sources.flatMap((source) => {
+  const labels = sources.flatMap((source, sourceIndex) => {
     const printable = normalizeSourceLabels(source, options);
+    if (packing) for (const label of printable) label.sourceIndex = sourceIndex;
     source.labelsCount = printable.length;
     return printable;
   });
@@ -528,7 +535,15 @@ function buildLabelPayload(req) {
     throw error;
   }
 
-  const groups = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic) : null;
+  const samples = new Map();
+  const groups = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic,
+    (image, label) => identifyStore(samples, image, (label.sourceIndex+1) + ". " + label.sourceName)) : null;
+  const report = req.body?.includeReport === "false" || req.path === "/api/convert-label" ? null : groups;
+  const stores = report ? await readStores(samples, JSON.parse(req.body.stores || "{}")) : [];
+  if (req.path === "/api/convert" && stores.some(s => !s.name || !s.marketplace)) {
+    const message = "Clique em Analisar e confirme a loja e o marketplace de cada origem antes de gerar o relatório.";
+    throw Object.assign(new Error(message), {statusCode:400, publicMessage:message});
+  }
   const baseName =
     sources.length === 1 && sources[0].name !== "ZPL colado"
       ? sources[0].name.replace(/\.[^.]+$/, "")
@@ -536,7 +551,7 @@ function buildLabelPayload(req) {
 
   return {
     baseName,
-    report: req.body?.includeReport === "false" ? null : groups,
+    report, stores,
     labels,
     sources,
     warnings: buildWarnings(sources, labels)
@@ -551,6 +566,7 @@ function getPayloadOptions(body) {
 
 function toAnalysis(payload) {
   return {
+    stores: payload.stores,
     labelsCount: payload.labels.length,
     sourcesCount: payload.sources.length,
     sources: payload.sources.map((source) => ({

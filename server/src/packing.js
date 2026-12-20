@@ -76,7 +76,7 @@ function packingGroups(entries) {
     }
     // Canonicalize only the key: preserve the printed product order.
     const ids = [...quantities.keys()].sort();
-    const key = JSON.stringify(ids);
+    const key = JSON.stringify([label.storeId, ids]);
     if (!families.has(key)) families.set(key, {multiple: ids.length > 1, groups: new Map()});
     const {groups} = families.get(key);
     const amounts = JSON.stringify(ids.map(id => quantities.get(id)));
@@ -111,7 +111,7 @@ export function packingOrder(entries) {
   });
 }
 
-export function attachPacking(labels, buffer, decode) {
+export function attachPacking(labels, buffer, decode, identify) {
   let rows;
   try { rows = readRows(buffer); }
   catch (e) { if (e.publicMessage) throw e; fail("Não foi possível ler a planilha. Use o Excel original (.xlsx)."); }
@@ -128,9 +128,11 @@ export function attachPacking(labels, buffer, decode) {
   const metrics = new PDFDocument({autoFirstPage:false});
   const entries = [];
   for (const [index, label] of labels.entries()) {
-    const code = tracking(decode(label.zpl));
+    const image = decode(label.zpl);
+    const code = tracking(image);
     if (!code || !orders.has(code)) fail("Etiqueta " + (index+1) + ": rastreio ilegível, repetido ou sem correspondência na planilha.");
     const items = orders.get(code);
+    label.storeId = identify(image, label);
     entries.push({label, items});
     label.productFooter = null;
     orders.delete(code);
@@ -140,7 +142,7 @@ export function attachPacking(labels, buffer, decode) {
   packingOrder(entries).forEach((entry, index) => {
     if (entry.position === 1) {
       const {group, page, count, units, items} = entry;
-      groups.push({group, page, count, units, items});
+      groups.push({group, page, count, units, items, storeId:entry.label.storeId});
     }
     const {label} = entry;
     label.packing = layout(entry, metrics);

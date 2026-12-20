@@ -367,6 +367,11 @@ function App() {
       formData.append("files", sheet);
       formData.append("packing", "true");
       formData.append("includeReport", String(includeReport));
+      if (includeReport && analysis?.stores) {
+        formData.append("stores", JSON.stringify(Object.fromEntries(
+          analysis.stores.map(({id,name,marketplace}) => [id,{name,marketplace}])
+        )));
+      }
     } else formData.append("rawZpl", rawZpl);
     formData.append("pageSize", settings.pageSize);
     formData.append("density", settings.density);
@@ -397,6 +402,12 @@ function App() {
     setAnalysis(null);
     setPreviews([]);
     setSelectedPreview(null);
+    setResult(null);
+  }
+
+  function updateStore(id, field, value) {
+    setAnalysis(current => ({...current, stores:current.stores.map(store =>
+      store.id === id ? {...store, [field]:value} : store)}));
     setResult(null);
   }
 
@@ -510,6 +521,21 @@ function App() {
                   onChange={event => {setIncludeReport(event.target.checked); setResult(null);}} />
                 Incluir relatório de separação no final do PDF
               </label>
+              {includeReport && analysis?.stores?.map((store,i) => (
+                <div className="report-store" key={store.id}>
+                  <strong>Relatório {i+1} · {store.orders} pedido(s)</strong>
+                  {store.image ? <img src={store.image} alt="Remetente original" /> :
+                    <span>Remetente não reconhecido. Confira se há só uma loja no arquivo {store.source}.</span>}
+                  <label>Loja
+                    <input type="text" maxLength={60} value={store.name} disabled={!!isWorking}
+                      onChange={event => updateStore(store.id,"name",event.target.value)} />
+                  </label>
+                  <label>Marketplace
+                    <input type="text" maxLength={30} value={store.marketplace} disabled={!!isWorking}
+                      onChange={event => updateStore(store.id,"marketplace",event.target.value)} />
+                  </label>
+                </div>
+              ))}
             </section>
           ) : <SettingsPanel
             settings={settings}

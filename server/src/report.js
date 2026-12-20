@@ -1,14 +1,14 @@
 const bold = "Helvetica-Bold";
 const regular = "Helvetica";
 
-export function drawReport(doc, groups, {pdfWidth: width, pdfHeight: height}, now = new Date()) {
+export function drawReport(doc, groups, {pdfWidth: width, pdfHeight: height}, store, now = new Date()) {
   const stamp = now.toLocaleString("pt-BR", {
     timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short"
   });
   const orders = groups.reduce((sum, g) => sum + g.count, 0);
   const units = groups.reduce((sum, g) => sum + g.units, 0);
   const left = 11, right = width - left;
-  const top = 83, bottom = height - 54;
+  const top = 99, bottom = height - 54;
   const description = {width: 184, lineGap: 0.3};
   const pages = [[]];
   let y = top;
@@ -44,14 +44,18 @@ export function drawReport(doc, groups, {pdfWidth: width, pdfHeight: height}, no
 
   pages.forEach((rows, i) => {
     doc.addPage({size:[width,height], margin:0});
-    text("JM COSMÉTICOS", left, 11, 9, bold);
+    text("JM MULTIMARCAS", left, 11, 9, bold);
     text(`RELATÓRIO   ${i+1}/${pages.length}`, right-78, 11, 8, bold);
     text("Separação e expedição", left, 24, 15, bold);
-    text("PDF gerado em " + stamp + "  |  Brasília", left, 43, 8);
-    rule(56,1);
-    text("GRUPO", left, 64, 7, bold);
-    text("PRODUTO / VARIAÇÃO / SKU", 50, 64, 7, bold);
-    text("SEPARAR", 238, 64, 7, bold);
+    const title = "Loja: " + store.name;
+    const market = "Marketplace: " + store.marketplace;
+    text(title, left, 43, Math.min(11,(right-left)/font(1,bold).widthOfString(title)), bold);
+    text(market, left, 59, Math.min(8,119/font(1,bold).widthOfString(market)), bold);
+    text("Gerado em " + stamp + "  |  Brasília", 136, 59, 7.5);
+    rule(72,1);
+    text("GRUPO", left, 80, 7, bold);
+    text("PRODUTO / VARIAÇÃO / SKU", 50, 80, 7, bold);
+    text("SEPARAR", 238, 80, 7, bold);
     rule(top,1);
     for (const row of rows) {
       const {group:g, y} = row;
@@ -70,7 +74,7 @@ export function drawReport(doc, groups, {pdfWidth: width, pdfHeight: height}, no
       rule(y+row.height);
     }
     rule(bottom,1);
-    text(`LOTE    ${groups.length} grupos     /     ${orders} pedidos     /     ${units} unidades`, left, bottom+6, 9, bold);
+    text(`LOJA    ${groups.length} grupos     /     ${orders} pedidos     /     ${units} unidades`, left, bottom+6, 9, bold);
     text("Separado por",left,height-20,8);
     text("Conferido por",width/2+5,height-20,8);
     doc.moveTo(64,height-12).lineTo(width/2-6,height-12)

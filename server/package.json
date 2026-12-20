@@ -8,6 +8,7 @@
     "start": "node src/index.js"
   },
   "dependencies": {
+    "@tesseract.js-data/por": "^1.0.0",
     "@zxing/library": "0.21.3",
     "adm-zip": "^0.5.16",
     "cors": "^2.8.5",

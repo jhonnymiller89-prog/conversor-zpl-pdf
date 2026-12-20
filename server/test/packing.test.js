@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import { packingOrder } from "../src/packing.js";
 
 const item = (sku, qty = 1, variation = "", name = "Produto") => ({ sku, qty, variation, name });
+test("same SKU from distinct stores keeps separate counts and global page numbers", () => {
+  const entries = ["A","B","A"].map(storeId => ({label:{storeId},items:[item("C",2)]}));
+  assert.deepEqual(packingOrder(entries).map(e => [e.label.storeId,e.page,e.group,e.count,e.units]),
+    [["A",1,1,2,4],["A",2,1,2,4],["B",3,2,1,2]]);
+});
 const order = (...rows) => packingOrder(rows.map((items, label) => ({ label, items }))).map(e => e.label);
 
 test("numbering resets per composition and counts all units", () => {
