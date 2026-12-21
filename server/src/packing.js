@@ -2,6 +2,7 @@ import AdmZip from "adm-zip";
 import { SaxesParser } from "saxes";
 import barcode from "@zxing/library";
 import PDFDocument from "pdfkit";
+import writeExcelFile from "write-excel-file/node";
 
 function fail(message) {
   throw Object.assign(new Error(message), { statusCode: 400, publicMessage: message });
@@ -19,7 +20,7 @@ function readRows(buffer) {
     let row, cell, value, reading;
     parser.on("doctype", () => fail("XML inválido."));
     parser.on("opentag", ({name, attributes}) => {
-      if (name === "row") row = {};
+      if (name === "row") row = Object.defineProperty({}, "line", {value:Number(attributes.r)});
       if (name === "c") cell = attributes;
       if (name === "si" || name === "c") value = "";
       reading = name === "t" || name === "v";
@@ -119,26 +120,70 @@ export function attachPacking(labels, buffer, decode, identify) {
   const key = name => Object.keys(header).find(k => header[k] === name);
   const track = key("tracking_number"), info = key("product_info");
   if (!track || !info || !rows.length) fail("A planilha precisa de tracking_number e product_info preenchidos.");
+  const audit = {labels:labels.length, rows:rows.length, matched:0, duplicates:0,
+    missingRows:0, missingLabels:0, issues:[]};
   const orders = new Map();
-  for (const row of rows) {
+  const idKey = key("order_sn");
+  function issue(reason, code, number, order) {
+    audit.issues.push({reason, tracking:code, number, row:order?.row, orderId:order?.orderId});
+  }
+  for (const [i,row] of rows.entries()) {
     const code = row[track]?.trim();
-    if (!code || orders.has(code)) fail("Rastreio ausente ou repetido na planilha.");
-    orders.set(code, {items:products(row[info] || ""),orderId:row[key("order_sn")]?.trim() || ""});
+    const order = {row:row.line || i+2, orderId:row[idKey]?.trim() || ""};
+    if (!code) issue("Rastreio ausente na planilha", "", null, order);
+    else if (orders.has(code)) {
+      const first = orders.get(code);
+      issue("Rastreio repetido na planilha (linha " + first.row + ")", code, null, order);
+      first.ambiguous = true;
+    } else orders.set(code, order);
+    try { order.items = products(row[info] || ""); }
+    catch (error) {
+      if (!error.publicMessage) throw error;
+      issue(error.publicMessage, code, null, order);
+    }
   }
   const metrics = new PDFDocument({autoFirstPage:false});
   const entries = [];
+  const seen = new Map();
   for (const [index, label] of labels.entries()) {
+    const number = index + 1;
     const image = decode(label.zpl);
     const code = tracking(image);
-    if (!code || !orders.has(code)) fail("Etiqueta " + (index+1) + ": rastreio ilegível, repetido ou sem correspondência na planilha.");
-    const {items,orderId} = orders.get(code);
+    const order = orders.get(code);
+    if (!code) {
+      issue("Rastreio ilegível na etiqueta", "", number);
+      continue;
+    }
+    if (seen.has(code)) {
+      audit.duplicates++;
+      issue("Etiqueta repetida (original nº " + seen.get(code) + ")", code, number, order);
+      continue;
+    }
+    seen.set(code, number);
+    if (!order) {
+      audit.missingRows++;
+      issue("Etiqueta sem pedido na planilha", code, number);
+      continue;
+    }
+    if (order.ambiguous || !order.items) {
+      issue("Pedido sem vínculo seguro", code, number, order);
+      continue;
+    }
+    audit.matched++;
+    const {items,orderId} = order;
     label.history = {items,orderId,tracking:code};
     label.storeId = identify(image, label);
     entries.push({label, items});
     label.productFooter = null;
-    orders.delete(code);
   }
-  if (orders.size) fail("Há " + orders.size + " rastreio(s) na planilha sem etiqueta correspondente.");
+  for (const [code,order] of orders) if (!seen.has(code)) {
+    audit.missingLabels++;
+    issue("Pedido sem etiqueta", code, null, order);
+  }
+  if (audit.issues.length) {
+    const message = "Lote incompatível. Corrija os arquivos para liberar a impressão.";
+    throw Object.assign(new Error(message), {statusCode:422, publicMessage:message, audit});
+  }
   const groups = [];
   packingOrder(entries).forEach((entry, index) => {
     if (entry.position === 1) {
@@ -151,7 +196,17 @@ export function attachPacking(labels, buffer, decode, identify) {
     labels[index] = label;
     label.index = index + 1;
   });
-  return groups;
+  return {groups, audit};
+}
+
+export async function auditExcel(issues) {
+  const data = [["Inconsistência","Etiqueta (entrada)","Linha Excel","ID do pedido","Rastreio"]
+    .map(value=>({value,fontWeight:"bold"}))];
+  for (const item of issues) {
+    data.push([item.reason,item.number,item.row,item.orderId,item.tracking]
+      .map(value=>value == null ? null : {value,type:typeof value==="number"?Number:String}));
+  }
+  return writeExcelFile(data,{columns:[60,22,16,26,26].map(width=>({width}))}).toBuffer();
 }
 
 // Coordinates in PDF points, shared with the preview. Reserve at most 30 mm.

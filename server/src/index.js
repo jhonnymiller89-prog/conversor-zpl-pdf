@@ -1,6 +1,6 @@
 import AdmZip from "adm-zip";
-import { attachPacking, drawPacking, tracking } from "./packing.js";
-import { registerHistory, checkHistory, saveHistory } from "./history.js";
+import { attachPacking, auditExcel, drawPacking, tracking } from "./packing.js";
+import { registerHistory, checkHistory, saveHistory, previousPrints } from "./history.js";
 import { drawReport } from "./report.js";
 import { identifyStore, readStores } from "./stores.js";
 import cors from "cors";
@@ -135,8 +135,15 @@ registerHistory(app,sendError);
 app.post("/api/analyze", upload.array("files", 20), async (req, res) => {
   try {
     const payload = await buildLabelPayload(req);
+    if (payload.audit) payload.audit.repeats = await previousPrints(payload).catch(()=>null);
     res.json(toAnalysis(payload));
   } catch (error) {
+    if (error.audit) {
+      try {
+        const excel = await auditExcel(error.audit.issues);
+        error.audit.excel = excel.toString("base64");
+      } catch { console.error("Falha ao exportar conferência"); }
+    }
     sendError(res, error);
   }
 });
@@ -591,8 +598,9 @@ async function buildLabelPayload(req) {
   }
 
   const samples = new Map();
-  const groups = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic,
+  const pack = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic,
     (image, label) => identifyStore(samples, image, (label.sourceIndex+1) + ". " + label.sourceName)) : null;
+  const groups = pack?.groups;
   const report = req.body?.includeReport === "false" || req.path === "/api/convert-label" ? null : groups;
   if (operator && !packing) {
     for (const label of labels) {
@@ -615,6 +623,7 @@ async function buildLabelPayload(req) {
       : "etiquetas-convertidas";
 
   return {
+    audit:pack?.audit,
     baseName,
     report, stores, operator, confirmed:req.body.confirmReprint === "true",queue:req.body.historyQueue==="true",
     labels,
@@ -631,6 +640,7 @@ function getPayloadOptions(body) {
 
 function toAnalysis(payload) {
   return {
+    audit:payload.audit,
     stores: payload.stores,
     labelsCount: payload.labels.length,
     sourcesCount: payload.sources.length,
@@ -1832,6 +1842,9 @@ function delay(ms) {
 }
 
 function sendError(res, error) {
+  if (error.audit || error.repeats) {
+    return res.status(error.statusCode).json({error:error.publicMessage,audit:error.audit,repeats:error.repeats});
+  }
   console.error(error);
   const message =
     error?.publicMessage ||

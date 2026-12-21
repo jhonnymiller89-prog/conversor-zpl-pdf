@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowDownToLine,
+  AlertTriangle,
   CheckCircle2,
   Eye,
   FileArchive,
@@ -98,6 +99,15 @@ function App() {
   const [isWorking, setIsWorking] = useState("");
   const [error, setError] = useState("");
   const [analysis, setAnalysis] = useState(null);
+  const [audit, setAudit] = useState(null);
+  const revision = useRef(0);
+  const ready = !packing || (sheet && files.length && files.length <= 19);
+  const blocked = packing && (!ready || !audit || audit.issues.length > 0);
+  useEffect(() => {
+    if (!packing || !ready || auth.status !== "authenticated") return;
+    const timer = setTimeout(analyzeInput, 200);
+    return () => clearTimeout(timer);
+  }, [files, sheet, packing, auth.status]);
   const [previews, setPreviews] = useState([]);
   const [selectedPreview, setSelectedPreview] = useState(null);
   const [printRequest, setPrintRequest] = useState(null);
@@ -216,8 +226,15 @@ function App() {
   }
 
   async function analyzeInput() {
+    if (packing) {
+      setAudit(null);
+      setPreviews([]);
+      setResult(null);
+    }
     await runRequest("analyze", "/api/analyze", async (response) => {
-      setAnalysis(await response.json());
+      const data = await response.json();
+      setAnalysis(data);
+      setAudit(data.audit);
       setPreviews([]);
       setResult(null);
     });
@@ -332,6 +349,8 @@ function App() {
   }
 
   async function runRequest(action, endpoint, onSuccess, extraFields = {}) {
+    const current = ++revision.current;
+    if (blocked && action !== "analyze") return;
     if (packing && (!sheet || !files.length || files.length > 19)) {
       setError("Selecione de 1 a 19 arquivos ZPL, TXT ou ZIP e a planilha Excel (.xlsx).");
       return;
@@ -351,22 +370,31 @@ function App() {
         body: buildFormData(fields)
       });
       let response = await send(extraFields);
+      if (current !== revision.current) return;
       if (response.status === 409 && extraFields.operator) {
-        const {error} = await response.json();
+        const {error,repeats} = await response.json();
+        if (packing && repeats && action==="convert") setAudit(prev=>({...prev,repeats}));
         if (!window.confirm(error)) return;
         response = await send({...extraFields,confirmReprint:"true"});
       }
 
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
+        if (payload?.audit) {
+          setAudit(payload.audit);
+          setAnalysis(null);
+          setPreviews([]);
+          setResult(null);
+          return;
+        }
         throw new Error(payload?.error || "Não foi possível processar a solicitação.");
       }
 
       await onSuccess(response);
     } catch (requestError) {
-      setError(requestError.message);
+      if (current === revision.current) setError(requestError.message);
     } finally {
-      setIsWorking("");
+      if (current === revision.current) setIsWorking("");
     }
   }
 
@@ -414,6 +442,12 @@ function App() {
   }
 
   function clearOutput() {
+    if (packing) {
+      revision.current++;
+      setIsWorking("");
+      setAudit(null);
+      setError("");
+    }
     setAnalysis(null);
     setPreviews([]);
     setSelectedPreview(null);
@@ -502,7 +536,7 @@ function App() {
               Colar ZPL
             </button>
             <button disabled={!!isWorking} className={packing ? "is-selected" : ""}
-              style={{gridColumn:"1 / -1"}} onClick={() => {setMode("packing"); clearOutput(); setError("");}}>
+              style={{gridColumn:"1 / -1"}} onClick={() => {if (!packing) {setMode("packing"); clearOutput(); setError("");}}}>
               <FileText size={17} /> ZPL + Planilha de Empacotamento
             </button>
           </div>
@@ -567,7 +601,9 @@ function App() {
 
           {error && <p className="message error">{error}</p>}
 
-          {analysis && <AnalysisPanel analysis={analysis} />}
+          {packing && isWorking==="analyze" && <div role="status" className="audit waiting"><LoaderCircle size={18} className="spin"/> Conferindo lote…</div>}
+          {packing && audit && <AuditPanel audit={audit}/>}
+          {analysis && !packing && <AnalysisPanel analysis={analysis} />}
 
           {previews.length > 0 && (
             <PreviewPanel
@@ -591,15 +627,15 @@ function App() {
           )}
 
           <div className="actions">
-            <button className="secondary-button" onClick={analyzeInput} disabled={!!isWorking || !hasInput}>
+            <button className="secondary-button" onClick={analyzeInput} disabled={!!isWorking || !hasInput || (packing && !sheet)}>
               {isWorking === "analyze" ? <LoaderCircle className="spin" size={19} /> : <SlidersHorizontal size={19} />}
               Analisar
             </button>
-            <button className="secondary-button" onClick={previewInput} disabled={!!isWorking || !hasInput}>
+            <button className="secondary-button" onClick={previewInput} disabled={!!isWorking || !hasInput || blocked}>
               {isWorking === "preview" ? <LoaderCircle className="spin" size={19} /> : <Eye size={19} />}
               Pré-visualizar
             </button>
-            <button className="primary-button" onClick={() => setPrintRequest({})} disabled={!!isWorking || !hasInput}>
+            <button className="primary-button" onClick={() => setPrintRequest({})} disabled={!!isWorking || !hasInput || blocked}>
               {isWorking === "convert" ? (
                 <>
                   <LoaderCircle className="spin" size={20} aria-hidden="true" />
@@ -931,6 +967,50 @@ function SettingsPanel({ settings, template, updateSetting, updateTemplate }) {
       </div>
     </section>
   );
+}
+
+function AuditPanel({audit}) {
+  const {labels,rows,matched,issues,repeats,excel} = audit;
+  const [url,setUrl] = useState("");
+  useEffect(()=>{
+    if (!excel) return;
+    const bytes = Uint8Array.from(atob(excel),c=>c.charCodeAt(0));
+    const link = URL.createObjectURL(new Blob([bytes],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+    setUrl(link);
+    return ()=>URL.revokeObjectURL(link);
+  },[excel]);
+  const invalid = issues.length > 0;
+  const percent = Math.min(invalid ? 99.99 : 100, matched * 100 / Math.max(labels,rows));
+  return <section className={"audit "+(invalid ? "invalid" : "valid")} aria-label="Conferência do lote">
+    <header role="status">
+      {invalid ? <AlertTriangle size={20}/> : <CheckCircle2 size={20}/>}
+      <strong>{invalid ? "Impressão bloqueada" : "Lote compatível"}</strong>
+      <b>{percent.toLocaleString("pt-BR",{maximumFractionDigits:2})}%</b>
+    </header>
+    <dl>
+      <div><dt>Etiquetas</dt><dd>{labels}</dd></div>
+      <div><dt>Pedidos na planilha</dt><dd>{rows}</dd></div>
+      <div><dt>Correspondências</dt><dd>{matched}</dd></div>
+    </dl>
+    {invalid && <>
+      <p>Sem pedido: {audit.missingRows} · Sem etiqueta: {audit.missingLabels} · Etiquetas repetidas: {audit.duplicates}</p>
+      <ol>{issues.map((item,i)=><li key={i}>
+        <strong>{item.reason}</strong>
+        <div>{[item.number && "Etiqueta "+item.number,item.row && "Linha "+item.row,
+          item.orderId && "Pedido "+item.orderId,item.tracking].filter(Boolean).join(" · ")}</div>
+      </li>)}</ol>
+      {excel && url ? <a download="inconsistencias.xlsx" href={url}>
+        <ArrowDownToLine size={17}/> Baixar inconsistências em Excel</a> : <p>Excel indisponível. Tente analisar novamente.</p>}
+    </>}
+    {repeats === null && <p className="waiting">Histórico indisponível. Reimpressões não verificadas.</p>}
+    {repeats?.length > 0 && <details className="waiting">
+      <summary>{repeats.length} de {labels} etiquetas já geradas</summary>
+      <ol>{repeats.map(r=><li key={r.page}>
+        <strong>{r.orderId || r.tracking || "Página "+r.page}</strong> · OP {r.op} · {r.stamp}
+      </li>)}</ol>
+    </details>}
+    {repeats?.length === 0 && <p>Nenhuma impressão anterior encontrada.</p>}
+  </section>;
 }
 
 function AnalysisPanel({ analysis }) {

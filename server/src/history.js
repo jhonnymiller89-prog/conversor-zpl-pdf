@@ -85,20 +85,45 @@ export function historyRows({labels, stores}) {
   });
 }
 
+export async function previousPrints(payload) {
+  const records = payload.records ?? historyRows(payload);
+  const keys = records.flatMap(r=>r.keys);
+  const rows = await bounded(run(`SELECT DISTINCT ON (k) k,op,
+    to_char(created AT TIME ZONE 'America/Sao_Paulo','DD/MM/YYYY HH24:MI') AS stamp, created::text AS moment
+    FROM print_history CROSS JOIN LATERAL unnest(keys) AS u(k)
+    WHERE keys && ARRAY(SELECT jsonb_array_elements_text($1::text::jsonb))
+      AND k = ANY(ARRAY(SELECT jsonb_array_elements_text($1::text::jsonb)))
+    ORDER BY k,created DESC,id DESC`,[JSON.stringify(keys)]));
+  const latest = new Map(rows.map(row=>[row.k,row]));
+  const repeats = [];
+  for (const record of records) {
+    let offset = 0;
+    for (const {page,orderId,tracking} of record.orders) {
+      // historyRows records the fingerprint, then optional order and tracking keys.
+      const end = offset + 1 + Number(!!orderId) + Number(!!tracking);
+      const last = record.keys.slice(offset,end).map(key=>latest.get(key)).filter(Boolean)
+        .sort((a,b)=>b.moment.localeCompare(a.moment))[0];
+      if (last) repeats.push({page,orderId,tracking,op:last.op,stamp:last.stamp});
+      offset = end;
+    }
+  }
+  return repeats.sort((a,b)=>a.page-b.page);
+}
+
 export async function checkHistory(payload) {
   payload.records = historyRows(payload);
   if (payload.confirmed) return;
-  const keys = payload.records.flatMap(r=>r.keys);
-  const [last] = await bounded(run(`SELECT op, to_char(created AT TIME ZONE 'America/Sao_Paulo','DD/MM/YYYY HH24:MI') AS stamp
-    FROM print_history WHERE keys && ARRAY(SELECT jsonb_array_elements_text($1::text::jsonb))
-    ORDER BY created DESC LIMIT 1`,[JSON.stringify(keys)])).catch(()=>{
-      payload.unchecked=true;
-      return [];
-    });
-  if (last) {
-    const message = "Há pedidos ou etiquetas já gerados neste lote. Última ocorrência: OP " +
-      last.op + " em " + last.stamp + ". Deseja gerar novamente?";
-    throw Object.assign(new Error(message),{publicMessage:message,statusCode:409});
+  const repeats = await previousPrints(payload).catch(()=>{
+    payload.unchecked=true;
+    return [];
+  });
+  if (repeats.length) {
+    const details = repeats.slice(0,5).map(r=>(r.orderId || r.tracking || "Página "+r.page) +
+      ": OP " + r.op + " em " + r.stamp);
+    if (repeats.length>5) details.push("Mais " + (repeats.length-5) + " no lote.");
+    const message = [repeats.length + " de " + payload.labels.length + " etiquetas já geradas.",
+      ...details,"Deseja gerar novamente?"].join("\n");
+    throw Object.assign(new Error(message),{publicMessage:message,statusCode:409,repeats});
   }
 }
 

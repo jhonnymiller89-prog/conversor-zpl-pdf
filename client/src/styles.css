@@ -988,3 +988,26 @@ input[type="range"] {
 .op-list input[type="radio"] { width: 18px; height: 18px; flex: none; accent-color: var(--jm-primary); margin: 0 8px 0 0; }
 .op-row .icon-button { flex: none; }
 .op-dialog .primary-button:disabled { opacity: .5; cursor: not-allowed; }
+.audit {
+  margin: 16px 0;
+  border: 1px solid #dedade;
+  border-radius: 8px;
+  background: white;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+.audit header, .audit a, .audit.waiting {display:flex; align-items:center; gap:8px; padding:12px 14px}
+.audit header b {margin-left:auto}
+.audit.invalid header {background:#ffeded; color:#a02128}
+.audit.valid header {background:#e4f7ee; color:#126041}
+.audit.waiting, .audit .waiting {background:#fff4d7; color:#754600}
+.audit dl {display:grid; grid-template-columns:repeat(3,1fr); margin:14px 0}
+.audit dl div {padding:0 10px; text-align:center}
+.audit dl div+div {border-left:1px solid #dedade}
+.audit dd {margin:4px 0 0; font-size:20px; font-weight:700}
+.audit p, .audit summary, .audit li {margin:0; padding:10px 14px; line-height:1.5}
+.audit summary {cursor:pointer; font-weight:700}
+.audit ol {list-style:none; max-height:220px; overflow:auto; margin:0; padding:0}
+.audit li, .audit a, .audit p {border-top:1px solid #ede8e8}
+.audit a {color:#922532; font-weight:700}
