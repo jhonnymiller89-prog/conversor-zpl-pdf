@@ -90,7 +90,7 @@ export async function checkHistory(payload) {
   if (payload.confirmed) return;
   const keys = payload.records.flatMap(r=>r.keys);
   const [last] = await bounded(run(`SELECT op, to_char(created AT TIME ZONE 'America/Sao_Paulo','DD/MM/YYYY HH24:MI') AS stamp
-    FROM print_history WHERE keys && ARRAY(SELECT jsonb_array_elements_text($1::jsonb))
+    FROM print_history WHERE keys && ARRAY(SELECT jsonb_array_elements_text($1::text::jsonb))
     ORDER BY created DESC LIMIT 1`,[JSON.stringify(keys)])).catch(()=>{
       payload.unchecked=true;
       return [];
@@ -120,8 +120,8 @@ export async function saveHistory(payload, now) {
 // A timed-out write can finish after the client has queued a retry.
 async function insert(entry) {
   await run(`INSERT INTO print_history(batch,created,op,store,market,orders,keys,units,products,groups)
-    SELECT batch,$1::timestamptz,$2,store,market,orders,keys,units,products,groups
-    FROM jsonb_to_recordset($3::jsonb) AS r(batch uuid,store text,market text,orders jsonb,
+    SELECT batch,$1::text::timestamptz,$2,store,market,orders,keys,units,products,groups
+    FROM jsonb_to_recordset($3::text::jsonb) AS r(batch uuid,store text,market text,orders jsonb,
       keys text[],units integer,products integer,groups integer)
     ON CONFLICT (batch,store,market) DO NOTHING`,
     [entry.created,entry.op,JSON.stringify(entry.records)]);
