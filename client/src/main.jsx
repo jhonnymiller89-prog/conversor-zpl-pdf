@@ -22,6 +22,8 @@ import {
   X
 } from "lucide-react";
 import "./styles.css";
+import PrintHistory from "./PrintHistory.jsx";
+import {useHistoryBackup} from "./historyBackup.js";
 
 const API_URL = import.meta.env.VITE_API_URL || "";
 const BRAND_LOGO = "/assets/jm-cosmeticos-logo.png";
@@ -89,7 +91,9 @@ function App() {
   const [template, setTemplate] = useState(loadStored("zpl-template", DEFAULT_TEMPLATE));
   const [profile, setProfile] = useState(loadStored("zpl-profile", { name: "" }));
   const [history, setHistory] = useState(loadStored("zpl-history", []));
+  const [showHistory,setShowHistory] = useState(false);
   const [auth, setAuth] = useState({ status: "checking", user: null, error: "" });
+  const backup=useHistoryBackup(API_URL,auth.status==="authenticated");
   const [isDragging, setIsDragging] = useState(false);
   const [isWorking, setIsWorking] = useState("");
   const [error, setError] = useState("");
@@ -243,7 +247,7 @@ function App() {
 
   async function convertSinglePreview(preview, operator) {
     await runRequest("convert-single", "/api/convert-label", async (response) => {
-      const blob = await response.blob();
+      const blob = await backup.pdfBlob(response);
       const downloadUrl = URL.createObjectURL(blob);
       const labelNumber = preview.globalIndex + 1;
       const nextResult = {
@@ -304,7 +308,7 @@ function App() {
   }
 
   async function savePdfResponse(response, operator) {
-    const blob = await response.blob();
+    const blob = await backup.pdfBlob(response);
     const downloadUrl = URL.createObjectURL(blob);
     const labelCount = response.headers.get("X-Label-Count") || "1";
     const sourceCount = response.headers.get("X-Source-Count") || "1";
@@ -341,11 +345,17 @@ function App() {
     setError("");
 
     try {
-      const response = await fetch(`${API_URL}${endpoint}`, {
+      const send = fields => fetch(`${API_URL}${endpoint}`, {
         method: "POST",
         credentials: "include",
-        body: buildFormData(extraFields)
+        body: buildFormData(fields)
       });
+      let response = await send(extraFields);
+      if (response.status === 409 && extraFields.operator) {
+        const {error} = await response.json();
+        if (!window.confirm(error)) return;
+        response = await send({...extraFields,confirmReprint:"true"});
+      }
 
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
@@ -366,12 +376,13 @@ function App() {
 
   function buildFormData(extraFields = {}) {
     const formData = new FormData();
+    formData.append("historyQueue","true");
     files.forEach((item) => formData.append("files", item.file));
     if (packing) {
       formData.append("files", sheet);
       formData.append("packing", "true");
       formData.append("includeReport", String(includeReport));
-      if (includeReport && analysis?.stores) {
+      if (analysis?.stores) {
         formData.append("stores", JSON.stringify(Object.fromEntries(
           analysis.stores.map(({id,name,marketplace}) => [id,{name,marketplace}])
         )));
@@ -437,7 +448,13 @@ function App() {
 
   return (
     <main className="page-shell">
-      <section className="workspace">
+      <nav className="print-tabs" aria-label="Área de trabalho">
+        <button aria-pressed={!showHistory} onClick={()=>setShowHistory(false)}><FileText size={18}/>Conversor</button>
+        <button disabled={!!isWorking} aria-pressed={showHistory} onClick={()=>setShowHistory(true)}><History size={18}/>Histórico de impressões</button>
+      </nav>
+      {(backup.warning||backup.notice) && <div role="alert" className="history-warning">{backup.warning} {backup.notice}</div>}
+      {showHistory && <PrintHistory api={API_URL} logout={logout} backup={backup}/>}
+      <section className="workspace" style={showHistory?{display:"none"}:undefined}>
         <aside className="intro-panel">
           <div className="brand-block">
             <img src={BRAND_LOGO} alt="JM Cosméticos" />
@@ -525,7 +542,7 @@ function App() {
                   onChange={event => {setIncludeReport(event.target.checked); setResult(null);}} />
                 Incluir relatório de separação no final do PDF
               </label>
-              {includeReport && analysis?.stores?.map((store,i) => (
+              {analysis?.stores?.map((store,i) => (
                 <div className="report-store" key={store.id}>
                   <strong>Relatório {i+1} · {store.orders} pedido(s)</strong>
                   {store.image ? <img src={store.image} alt="Remetente original" /> :
@@ -1161,7 +1178,7 @@ function LocalPanel({ profile, setProfile, history, setHistory }) {
           ))}
           <button className="ghost-button" onClick={() => setHistory([])}>
             <Trash2 size={16} aria-hidden="true" />
-            Limpar histórico
+            Limpar histórico local
           </button>
         </div>
       )}
@@ -1177,8 +1194,8 @@ function TrustSections() {
         <div>
           <strong>Privacidade</strong>
           <p>
-            Os arquivos são usados apenas durante a conversão. O serviço não cria banco de dados nem
-            mantém histórico no servidor.
+            O histórico compartilhado registra operador, data, hora, loja, marketplace, IDs,
+            rastreios e totais. Não armazena arquivos, endereços ou imagens das etiquetas.
           </p>
         </div>
       </article>

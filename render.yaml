@@ -12,5 +12,9 @@ services:
         value: jmcosmeticos
       - key: APP_PASSWORD
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: HISTORY_KEY
+        generateValue: true
       - key: SESSION_SECRET
         generateValue: true

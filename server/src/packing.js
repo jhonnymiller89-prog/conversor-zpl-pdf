@@ -49,7 +49,7 @@ export function products(info) {
   });
 }
 
-function tracking(image) {
+export function tracking(image) {
   if (!image) return null;
   const {width, height, gray} = image;
   const reader = new barcode.Code128Reader();
@@ -123,7 +123,7 @@ export function attachPacking(labels, buffer, decode, identify) {
   for (const row of rows) {
     const code = row[track]?.trim();
     if (!code || orders.has(code)) fail("Rastreio ausente ou repetido na planilha.");
-    orders.set(code, products(row[info] || ""));
+    orders.set(code, {items:products(row[info] || ""),orderId:row[key("order_sn")]?.trim() || ""});
   }
   const metrics = new PDFDocument({autoFirstPage:false});
   const entries = [];
@@ -131,7 +131,8 @@ export function attachPacking(labels, buffer, decode, identify) {
     const image = decode(label.zpl);
     const code = tracking(image);
     if (!code || !orders.has(code)) fail("Etiqueta " + (index+1) + ": rastreio ilegível, repetido ou sem correspondência na planilha.");
-    const items = orders.get(code);
+    const {items,orderId} = orders.get(code);
+    label.history = {items,orderId,tracking:code};
     label.storeId = identify(image, label);
     entries.push({label, items});
     label.productFooter = null;
@@ -145,6 +146,7 @@ export function attachPacking(labels, buffer, decode, identify) {
       groups.push({group, page, count, units, items, storeId:entry.label.storeId});
     }
     const {label} = entry;
+    label.history.group = entry.group;
     label.packing = layout(entry, metrics);
     labels[index] = label;
     label.index = index + 1;

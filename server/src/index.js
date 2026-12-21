@@ -1,5 +1,6 @@
 import AdmZip from "adm-zip";
-import { attachPacking, drawPacking } from "./packing.js";
+import { attachPacking, drawPacking, tracking } from "./packing.js";
+import { registerHistory, checkHistory, saveHistory } from "./history.js";
 import { drawReport } from "./report.js";
 import { identifyStore, readStores } from "./stores.js";
 import cors from "cors";
@@ -87,7 +88,8 @@ let lastLabelaryRequestAt = 0;
 let ocrWorkerPromise = null;
 const conversionJobs = new Map();
 
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || "http://localhost:5173", credentials: true }));
+app.use(cors({ origin: process.env.CLIENT_ORIGIN || "http://localhost:5173", credentials: true,
+  exposedHeaders:["X-History-Length","X-History-Unchecked","X-Label-Count","X-Page-Size","X-Source-Count"] }));
 app.use(express.json({ limit: "2mb" }));
 
 app.get("/api/health", (_req, res) => {
@@ -128,6 +130,7 @@ app.post("/api/auth/logout", (_req, res) => {
 });
 
 app.use("/api", requireAuth);
+registerHistory(app,sendError);
 
 app.post("/api/analyze", upload.array("files", 20), async (req, res) => {
   try {
@@ -186,6 +189,7 @@ app.post("/api/convert", upload.array("files", 20), async (req, res) => {
     const settings = getConversionSettings(req.body);
     const payload = await buildLabelPayload(req);
 
+    await checkHistory(payload);
     if (payload.labels.length >= ASYNC_CONVERT_LABEL_THRESHOLD) {
       const job = createConversionJob(payload, settings);
       res.status(202).json({
@@ -243,7 +247,9 @@ app.post("/api/convert-label", upload.array("files", 20), async (req, res) => {
     const payload = await buildLabelPayload(req);
     const labelIndex = Math.floor(clampNumber(Number(req.body?.labelIndex ?? 0), 0, payload.labels.length - 1));
     const label = payload.labels[labelIndex];
-    const pdfBytes = await createPdfBytes({ ...payload, labels: [label], report: null }, settings);
+    const single = { ...payload, labels: [label], report: null };
+    await checkHistory(single);
+    const pdfBytes = await createPdfBytes(single, settings);
     const safeBaseName = payload.baseName.replace(/[^\w.-]+/g, "-");
     const labelNumber = labelIndex + 1;
 
@@ -255,7 +261,7 @@ app.post("/api/convert-label", upload.array("files", 20), async (req, res) => {
     res.setHeader("X-Label-Count", "1");
     res.setHeader("X-Source-Count", "1");
     res.setHeader("X-Page-Size", settings.preset.label);
-    res.send(Buffer.from(pdfBytes));
+    deliver(res,pdfBytes,single,req.body.historyQueue==="true");
   } catch (error) {
     sendError(res, error);
   }
@@ -306,6 +312,12 @@ function operatorCaption(operator, now) {
 
 async function createPdfBytes(payload, settings) {
   const now = new Date();
+  const bytes = await renderPdf(payload, settings, now);
+  await saveHistory(payload, now);
+  return bytes;
+}
+
+async function renderPdf(payload, settings, now) {
   const caption = operatorCaption(payload.operator, now);
   if (canUseStreamedPdf(payload, settings)) {
     return createStreamedPdfBytes(payload, settings, caption, now);
@@ -427,7 +439,19 @@ function sendPdf(res, pdfBytes, payload, settings) {
   res.setHeader("X-Label-Count", String(payload.labels.length));
   res.setHeader("X-Source-Count", String(payload.sources.length));
   res.setHeader("X-Page-Size", settings.preset.label);
-  res.send(Buffer.from(pdfBytes));
+  deliver(res,pdfBytes,payload,payload.queue);
+}
+
+function deliver(res,bytes,payload,queue) {
+  res.set("Cache-Control","no-store");
+  if(payload.unchecked) res.set("X-History-Unchecked","true");
+  if(payload.pending && queue) {
+    // Prefix the receipt only for clients that understand this framing.
+    res.set("Content-Type","application/octet-stream");
+    res.set("X-History-Length",String(payload.pending.length));
+    return res.send(Buffer.concat([Buffer.from(payload.pending),Buffer.from(bytes)]));
+  }
+  res.send(Buffer.from(bytes));
 }
 
 function cleanupConversionJobs() {
@@ -570,8 +594,18 @@ async function buildLabelPayload(req) {
   const groups = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic,
     (image, label) => identifyStore(samples, image, (label.sourceIndex+1) + ". " + label.sourceName)) : null;
   const report = req.body?.includeReport === "false" || req.path === "/api/convert-label" ? null : groups;
-  const stores = report ? await readStores(samples, JSON.parse(req.body.stores || "{}")) : [];
-  if (req.path === "/api/convert" && stores.some(s => !s.name || !s.marketplace)) {
+  if (operator && !packing) {
+    for (const label of labels) {
+      const image = decodeEmbeddedZplGraphic(label.zpl);
+      if (image) label.storeId = identifyStore(samples,image,label.sourceName);
+      label.history = {
+        tracking:tracking(image) || "",
+        orderId:label.zpl.match(/\^FD(?:ID\s+(?:do\s+)?)?Pedido\s*:\s*([\w-]+)\s*\^FS/i)?.[1] || ""
+      };
+    }
+  }
+  const stores = samples.size ? await readStores(samples, JSON.parse(req.body.stores || "{}")) : [];
+  if (report && req.path === "/api/convert" && stores.some(s => !s.name || !s.marketplace)) {
     const message = "Clique em Analisar e confirme a loja e o marketplace de cada origem antes de gerar o relatório.";
     throw Object.assign(new Error(message), {statusCode:400, publicMessage:message});
   }
@@ -582,7 +616,7 @@ async function buildLabelPayload(req) {
 
   return {
     baseName,
-    report, stores, operator,
+    report, stores, operator, confirmed:req.body.confirmReprint === "true",queue:req.body.historyQueue==="true",
     labels,
     sources,
     warnings: buildWarnings(sources, labels)
