@@ -84,6 +84,9 @@ function App() {
   const [files, setFiles] = useState([]);
   const [rawZpl, setRawZpl] = useState("");
   const [mode, setMode] = useState("upload");
+  const [workspace, setWorkspace] = useState("converter");
+  const showSettings = workspace === "settings";
+  const showHistory = workspace === "history";
   const [sheet, setSheet] = useState(null);
   const [includeReport, setIncludeReport] = useState(true);
   const packing = mode === "packing";
@@ -92,7 +95,6 @@ function App() {
   const [template, setTemplate] = useState(loadStored("zpl-template", DEFAULT_TEMPLATE));
   const [profile, setProfile] = useState(loadStored("zpl-profile", { name: "" }));
   const [history, setHistory] = useState(loadStored("zpl-history", []));
-  const [showHistory,setShowHistory] = useState(false);
   const [auth, setAuth] = useState({ status: "checking", user: null, error: "" });
   const backup=useHistoryBackup(API_URL,auth.status==="authenticated");
   const [isDragging, setIsDragging] = useState(false);
@@ -136,9 +138,15 @@ function App() {
     localStorage.setItem("zpl-history", JSON.stringify(history));
   }, [history]);
 
+  function resetSettings() {
+    setSettings(DEFAULT_SETTINGS);
+    setTemplate(DEFAULT_TEMPLATE);
+    if (!packing) clearOutput();
+  }
+
   function updateSetting(key, value) {
     setSettings((current) => ({ ...current, [key]: value }));
-    clearOutput();
+    if (!packing) clearOutput();
   }
 
   function updateTemplate(path, value) {
@@ -155,7 +163,7 @@ function App() {
 
       return { ...current, [path]: value };
     });
-    clearOutput();
+    if (!packing) clearOutput();
   }
 
   function selectFiles(fileList) {
@@ -483,8 +491,9 @@ function App() {
   return (
     <main className="page-shell">
       <nav className="print-tabs" aria-label="Área de trabalho">
-        <button aria-pressed={!showHistory} onClick={()=>setShowHistory(false)}><FileText size={18}/>Conversor</button>
-        <button disabled={!!isWorking} aria-pressed={showHistory} onClick={()=>setShowHistory(true)}><History size={18}/>Histórico de impressões</button>
+        <button aria-pressed={workspace === "converter"} onClick={() => setWorkspace("converter")}><FileText size={18}/>Conversor</button>
+        <button disabled={!!isWorking} aria-pressed={showSettings} onClick={() => setWorkspace("settings")}><Settings2 size={18}/>Configurações</button>
+        <button disabled={!!isWorking} aria-pressed={showHistory} onClick={() => setWorkspace("history")}><History size={18}/>Histórico de impressões</button>
       </nav>
       {(backup.warning||backup.notice) && <div role="alert" className="history-warning">{backup.warning} {backup.notice}</div>}
       {showHistory && <PrintHistory api={API_URL} logout={logout} backup={backup}/>}
@@ -509,6 +518,21 @@ function App() {
         </aside>
 
         <section className="converter-panel" aria-label="Conversor de etiquetas ZPL para PDF">
+          {showSettings && (
+            <>
+              <SettingsPanel settings={savedSettings} template={template}
+                updateSetting={updateSetting} updateTemplate={updateTemplate} />
+              <div className="settings-actions">
+                <button className="ghost-button" onClick={resetSettings}>
+                  <RotateCw size={17} aria-hidden="true" /> Restaurar padrões
+                </button>
+                <button className="primary-button" onClick={() => setWorkspace("converter")}>
+                  Voltar ao conversor
+                </button>
+              </div>
+            </>
+          )}
+          <div className="converter-content" hidden={showSettings}>
           <div className="panel-header">
             <div>
               <strong>Entrada da conversão</strong>
@@ -562,7 +586,7 @@ function App() {
             />
           )}
 
-          {packing ? (
+          {packing && (
             <section className="options-panel">
               <label>Lista de empacotamento Shopee (.xlsx)
                 <input type="file" accept=".xlsx" disabled={!!isWorking} key={sheet ? "selected" : "empty"}
@@ -592,12 +616,7 @@ function App() {
                 </div>
               ))}
             </section>
-          ) : <SettingsPanel
-            settings={settings}
-            template={template}
-            updateSetting={updateSetting}
-            updateTemplate={updateTemplate}
-          />}
+          )}
 
           {error && <p className="message error">{error}</p>}
 
@@ -653,6 +672,7 @@ function App() {
                 Baixar PDF
               </a>
             )}
+          </div>
           </div>
         </section>
       </section>
@@ -806,6 +826,7 @@ function SettingsPanel({ settings, template, updateSetting, updateTemplate }) {
         <Settings2 size={19} aria-hidden="true" />
         <strong>Configurações de impressão</strong>
       </div>
+      <span className="settings-scope">Arquivo e Colar ZPL · Salvo automaticamente neste navegador. Com planilha, o formato é fixo em 10 × 15 cm.</span>
 
       <div className="settings-grid">
         <label>
