@@ -253,6 +253,7 @@ p {
   font-size: 0.9rem;
 }
 
+.batch-inputs,
 .converter-content:not([hidden]) {
   display: grid;
   gap: 16px;
@@ -803,6 +804,7 @@ input[type="range"] {
 }
 
 .result-box {
+  flex-wrap: wrap;
   padding: 14px;
   border: 1px solid #bde8cd;
   border-radius: 8px;
@@ -810,9 +812,25 @@ input[type="range"] {
   background: #f0fff5;
 }
 
+.result-box > div {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 220px;
+}
+
+.result-box .download-button {
+  margin-left: auto;
+}
+
+.batch-inputs input[type="checkbox"] {
+  width: 18px;
+  min-height: 18px;
+  flex-shrink: 0;
+}
+
 .actions {
   display: grid;
-  grid-template-columns: repeat(2, auto) minmax(0, 1fr) auto;
+  grid-template-columns: repeat(2, auto) minmax(0, 1fr);
   gap: 10px;
 }
 

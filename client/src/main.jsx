@@ -99,6 +99,7 @@ function App() {
   const backup=useHistoryBackup(API_URL,auth.status==="authenticated");
   const [isDragging, setIsDragging] = useState(false);
   const [isWorking, setIsWorking] = useState("");
+  const converting = isWorking === "convert" || isWorking === "convert-single";
   const [error, setError] = useState("");
   const [analysis, setAnalysis] = useState(null);
   const [audit, setAudit] = useState(null);
@@ -167,6 +168,7 @@ function App() {
   }
 
   function selectFiles(fileList) {
+    if (converting) return;
     setError("");
     clearOutput();
 
@@ -288,9 +290,7 @@ function App() {
         })
       };
 
-      setResult(nextResult);
-      setHistory((current) => [nextResult, ...current].slice(0, 10));
-      triggerDownload(nextResult.url, nextResult.name);
+      finishConversion(nextResult);
     }, { labelIndex: String(preview.globalIndex), operator });
   }
 
@@ -351,9 +351,14 @@ function App() {
       })
     };
 
+    finishConversion(nextResult);
+  }
+
+  function finishConversion(nextResult) {
+    triggerDownload(nextResult.url, nextResult.name);
+    clearAll();
     setResult(nextResult);
     setHistory((current) => [nextResult, ...current].slice(0, 10));
-    triggerDownload(nextResult.url, nextResult.name);
   }
 
   async function runRequest(action, endpoint, onSuccess, extraFields = {}) {
@@ -441,6 +446,8 @@ function App() {
   }
 
   function clearAll() {
+    setAudit(null);
+    setIsDragging(false);
     setSheet(null);
     setFiles([]);
     setRawZpl("");
@@ -533,6 +540,7 @@ function App() {
             </>
           )}
           <div className="converter-content" hidden={showSettings}>
+          <div className="batch-inputs" inert={converting}>
           <div className="panel-header">
             <div>
               <strong>Entrada da conversão</strong>
@@ -618,6 +626,7 @@ function App() {
             </section>
           )}
 
+          </div>
           {error && <p className="message error">{error}</p>}
 
           {packing && isWorking==="analyze" && <div role="status" className="audit waiting"><LoaderCircle size={18} className="spin"/> Conferindo lote…</div>}
@@ -634,14 +643,17 @@ function App() {
           )}
 
           {result && (
-            <div className="result-box">
+            <div className="result-box" role="status">
               <CheckCircle2 size={24} aria-hidden="true" />
               <div>
-                <strong>PDF gerado com sucesso</strong>
+                <strong>PDF gerado com sucesso. Pronto para um novo lote.</strong>
                 <span>
-                  {result.labelCount} etiqueta(s), {result.sourceCount} origem(ns), {result.pageSize}
+                  {result.labelCount} {Number(result.labelCount) === 1 ? "etiqueta" : "etiquetas"} · {result.pageSize} · OP: {result.operator}
                 </span>
               </div>
+              <a className="download-button" href={result.url} download={result.name}>
+                <ArrowDownToLine size={18} aria-hidden="true" /> Baixar PDF
+              </a>
             </div>
           )}
 
@@ -667,11 +679,6 @@ function App() {
                 </>
               )}
             </button>
-            {result && (
-              <a className="download-button" href={result.url} download={result.name}>
-                Baixar PDF
-              </a>
-            )}
           </div>
           </div>
         </section>
