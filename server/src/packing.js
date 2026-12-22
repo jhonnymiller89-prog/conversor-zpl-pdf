@@ -112,6 +112,34 @@ export function packingOrder(entries) {
   });
 }
 
+const graphemes = new Intl.Segmenter("pt-BR", {granularity:"grapheme"});
+const unsupported = /[^\x20-\x7e\xa0-\xff\u2010-\u2026]/u;
+
+function printableItems(entry) {
+  return entry.items.map(item => {
+    const copy = {...item};
+    for (const [key, field] of [["name","produto"],["variation","variação"],["sku","SKU"]]) {
+      const value = item[key].normalize("NFC");
+      copy[key] = value;
+      if (!unsupported.test(value)) continue;
+      let text = "";
+      // Remove whole emoji sequences, including modifiers, flags and joined symbols.
+      for (const {segment} of graphemes.segment(value)) {
+        if (unsupported.test(segment) && /[\p{Extended_Pictographic}\p{Emoji_Presentation}\u20e3]/u.test(segment)) {
+          continue;
+        }
+        text += segment;
+      }
+      const order = entry.label.history.orderId || entry.label.history.tracking;
+      if (!text.trim() || unsupported.test(text)) {
+        fail("Pedido " + order + ": confira o campo " + field + ". Não foi possível imprimi-lo com segurança.");
+      }
+      copy[key] = key === "sku" ? text.trim() : text.trim().replace(/ {2,}/g," ");
+    }
+    return copy;
+  });
+}
+
 export function attachPacking(labels, buffer, decode, identify) {
   let rows;
   try { rows = readRows(buffer); }
@@ -186,13 +214,14 @@ export function attachPacking(labels, buffer, decode, identify) {
   }
   const groups = [];
   packingOrder(entries).forEach((entry, index) => {
+    const items = printableItems(entry);
     if (entry.position === 1) {
-      const {group, page, count, units, items} = entry;
+      const {group, page, count, units} = entry;
       groups.push({group, page, count, units, items, storeId:entry.label.storeId});
     }
     const {label} = entry;
     label.history.group = entry.group;
-    label.packing = layout(entry, metrics);
+    label.packing = layout({...entry,items}, metrics);
     labels[index] = label;
     label.index = index + 1;
   });
@@ -232,7 +261,6 @@ function layout({items, page, total, group, position, count, units}, doc) {
     const lines = [...header];
     let y = 17;
     function column(value, x, max, fontSize, bold, badge = false) {
-      if (/[^\x20-\x7e\xa0-\xff\u2010-\u2026]/u.test(value)) fail("Há caracteres não suportados no produto ou SKU.");
       doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(fontSize);
       let offset = y;
       while (value) {
