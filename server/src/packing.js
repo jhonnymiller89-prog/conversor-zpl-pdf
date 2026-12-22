@@ -156,7 +156,8 @@ export function attachPacking(labels, buffer, decode, identify) {
     audit.issues.push({reason, tracking:code, number, row:order?.row, orderId:order?.orderId});
   }
   for (const [i,row] of rows.entries()) {
-    const code = row[track]?.trim();
+    // Retire Perto de Você appends a second identifier only in the spreadsheet.
+    const code = row[track]?.trim().replace(/^(BR\d{12}[A-Z])SPXLM\d{8}$/, "$1");
     const order = {row:row.line || i+2, orderId:row[idKey]?.trim() || ""};
     if (!code) issue("Rastreio ausente na planilha", "", null, order);
     else if (orders.has(code)) {
