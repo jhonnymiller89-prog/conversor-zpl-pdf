@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowDownToLine,
@@ -23,12 +23,14 @@ import {
   X
 } from "lucide-react";
 import "./styles.css";
+import "./central.css";
+import {BatchTable, DropZone, PrintOptions} from "./Central.jsx";
 import PrintHistory from "./PrintHistory.jsx";
 import {useHistoryBackup} from "./historyBackup.js";
 
 const API_URL = import.meta.env.VITE_API_URL || "";
 const BRAND_LOGO = "/assets/jm-cosmeticos-logo.png";
-const ACCEPTED_EXTENSIONS = [".zpl", ".txt", ".zip"];
+const isSheet = item => /\.xlsx$/i.test(item.file.name);
 const PAGE_SIZES = [
   { value: "10x15", label: "10 x 15 cm" },
   { value: "10x10", label: "10 x 10 cm" },
@@ -87,9 +89,13 @@ function App() {
   const [workspace, setWorkspace] = useState("converter");
   const showSettings = workspace === "settings";
   const showHistory = workspace === "history";
-  const [sheet, setSheet] = useState(null);
-  const [includeReport, setIncludeReport] = useState(true);
-  const packing = mode === "packing";
+  const [operator,setOperator] = useState("");
+  const [split,setSplit] = useState(false);
+  const [progress,setProgress] = useState(null);
+  const [includeReport,setIncludeReport] = useState(true);
+  const sheets = files.filter(isSheet);
+  const labels = files.filter(item=>!isSheet(item));
+  const packing = sheets.length > 0;
   const [savedSettings, setSettings] = useState(loadStored("zpl-settings", DEFAULT_SETTINGS));
   const settings = packing ? DEFAULT_SETTINGS : savedSettings;
   const [template, setTemplate] = useState(loadStored("zpl-template", DEFAULT_TEMPLATE));
@@ -104,21 +110,20 @@ function App() {
   const [analysis, setAnalysis] = useState(null);
   const [audit, setAudit] = useState(null);
   const revision = useRef(0);
-  const ready = !packing || (sheet && files.length && files.length <= 19);
-  const blocked = packing && (!ready || !audit || audit.issues.length > 0);
+  const ready = !!(labels.length || rawZpl.trim());
+  const blocked = !ready || !analysis || (packing && (!audit || audit.issues.length > 0));
   useEffect(() => {
-    if (!packing || !ready || auth.status !== "authenticated") return;
-    const timer = setTimeout(analyzeInput, 200);
+    if (!ready || auth.status !== "authenticated" || showSettings || showHistory || analysis || audit) return;
+    const timer = setTimeout(analyzeInput, 350);
     return () => clearTimeout(timer);
-  }, [files, sheet, packing, auth.status]);
+  }, [files, rawZpl, template, savedSettings, auth.status,workspace]);
   const [previews, setPreviews] = useState([]);
+  const [previewTotal,setPreviewTotal] = useState(0);
   const [selectedPreview, setSelectedPreview] = useState(null);
   const [printRequest, setPrintRequest] = useState(null);
   const [result, setResult] = useState(null);
 
-  const totalSize = useMemo(() => files.reduce((sum, item) => sum + item.file.size, 0), [files]);
-  const hasInput = files.length > 0 || rawZpl.trim().length > 0;
-
+  const hasInput = files.length > 0 || !!rawZpl.trim();
   useEffect(() => {
     checkSession();
   }, []);
@@ -167,36 +172,30 @@ function App() {
     if (!packing) clearOutput();
   }
 
-  function selectFiles(fileList) {
-    if (converting) return;
-    setError("");
-    clearOutput();
-
+  async function selectFiles(fileList) {
     const incoming = Array.from(fileList || []);
-    if (!incoming.length) return;
-
+    if (!incoming.length || converting) return;
+    if (incoming.some(f=>!f.size || f.size>25*1024*1024 || !/\.(zpl|txt|zip|xlsx)$/i.test(f.name)))
+      return setError("Use arquivos ZIP, ZPL, TXT ou XLSX não vazios de até 25 MB.");
+    if (incoming.length>20) return setError("Selecione até 20 arquivos.");
+    const current = revision.current;
     const accepted = [];
-    const rejected = [];
-
-    for (const nextFile of incoming) {
-      const isAccepted = ACCEPTED_EXTENSIONS.some((extension) =>
-        nextFile.name.toLowerCase().endsWith(extension)
-      );
-
-      if (isAccepted) {
-        accepted.push({
-          id: `${nextFile.name}-${nextFile.size}-${nextFile.lastModified}-${crypto.randomUUID()}`,
-          file: nextFile
-        });
-      } else {
-        rejected.push(nextFile.name);
+    try {
+      for (const file of incoming) {
+        const id = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",await file.arrayBuffer()))).join(".");
+        if (current!==revision.current) return;
+        if ([...accepted,...files].some(item=>item.id===id))
+          return setError("Arquivo repetido: "+file.name+". A seleção anterior foi mantida.");
+        accepted.push({id,file});
       }
-    }
-
-    if (accepted.length) setFiles((current) => [...current, ...accepted]);
-    if (rejected.length) setError("Alguns arquivos foram ignorados. Use apenas .zpl, .txt ou .zip.");
+    } catch {return setError("Não foi possível ler os arquivos. Tente novamente.");}
+    const replace = files.length && accepted.some(isSheet) && accepted.some(item=>!isSheet(item));
+    if (replace && !window.confirm("Substituir os arquivos atuais pelo novo conjunto?")) return;
+    const next = replace ? accepted : [...files,...accepted];
+    if (next.length>20) return setError("Limite de 20 arquivos por envio.");
+    clearOutput();
+    setFiles(next);
   }
-
   async function checkSession() {
     try {
       const response = await fetch(`${API_URL}/api/auth/session`, { credentials: "include" });
@@ -231,7 +230,7 @@ function App() {
 
   async function logout() {
     await fetch(`${API_URL}/api/auth/logout`, { method: "POST", credentials: "include" }).catch(() => null);
-    clearOutput();
+    clearAll();
     setAuth({ status: "anonymous", user: null, error: "" });
   }
 
@@ -241,25 +240,42 @@ function App() {
       setPreviews([]);
       setResult(null);
     }
-    await runRequest("analyze", "/api/analyze", async (response) => {
+    const checkId = crypto.randomUUID();
+    let active = true;
+    let timer;
+    async function poll() {
+      if (!active || revision.current !== version) return;
+      try {
+        const response = await fetch(API_URL+"/api/analyze/"+checkId,{credentials:"include"});
+        const value = await response.json();
+        if (active && revision.current===version && Array.isArray(value)) setProgress(value);
+      } catch { /* The analysis response is authoritative. */ }
+      if (active) timer=setTimeout(poll,750);
+    }
+    const request = runRequest("analyze", "/api/analyze", async (response) => {
       const data = await response.json();
+      if (!active || revision.current !== version) return;
       setAnalysis(data);
       setAudit(data.audit);
       setPreviews([]);
       setResult(null);
-    });
+    },{checkId});
+    const version = revision.current;
+    if (packing) timer=setTimeout(poll,750);
+    await request;
+    active=false;
+    clearTimeout(timer);
   }
 
-  async function previewInput() {
+  async function previewInput(sheetIndex) {
     await runRequest("preview", "/api/preview", async (response) => {
       const payload = await response.json();
-      setAnalysis(payload);
-      setPreviews(payload.previews || []);
-      setSelectedPreview(null);
-      setResult(null);
-    });
+      const list = payload.previews || [];
+      setPreviewTotal(payload.previewTotal);
+      setPreviews(list);
+      setSelectedPreview(sheetIndex == null ? null : list[0]);
+    },sheetIndex == null ? {} : {previewSheet:String(sheetIndex)});
   }
-
   async function convertInput(operator) {
     await runRequest("convert", "/api/convert", async (response) => {
       if (response.status === 202) {
@@ -313,6 +329,7 @@ function App() {
         throw new Error(statusPayload.error || "Não foi possível gerar o PDF.");
       }
 
+      setProgress([statusPayload.completed,statusPayload.labelsCount]);
       if (statusPayload.status !== "ready") continue;
 
       const downloadResponse = await fetch(`${API_URL}/api/convert-jobs/${jobId}/download`, {
@@ -344,7 +361,7 @@ function App() {
       operator,
       sourceCount,
       pageSize: finalPageSize,
-      name: buildDownloadName(),
+      name: response.headers.has("X-Archive") ? "etiquetas-por-loja.zip" : buildDownloadName(),
       createdAt: new Date().toLocaleString("pt-BR", {
         dateStyle: "short",
         timeStyle: "short"
@@ -362,12 +379,8 @@ function App() {
   }
 
   async function runRequest(action, endpoint, onSuccess, extraFields = {}) {
-    const current = ++revision.current;
     if (blocked && action !== "analyze") return;
-    if (packing && (!sheet || !files.length || files.length > 19)) {
-      setError("Selecione de 1 a 19 arquivos ZPL, TXT ou ZIP e a planilha Excel (.xlsx).");
-      return;
-    }
+    const current = ++revision.current;
     if (!hasInput) {
       setError("Envie arquivos ou cole um código ZPL para continuar.");
       return;
@@ -377,11 +390,14 @@ function App() {
     setError("");
 
     try {
-      const send = fields => fetch(`${API_URL}${endpoint}`, {
-        method: "POST",
-        credentials: "include",
-        body: buildFormData(fields)
-      });
+      let cached = action !== "analyze" && analysis?.batchId;
+      const send = async fields => {
+        const post = () => fetch(API_URL+endpoint,{method:"POST",credentials:"include",body:buildFormData(fields,cached)});
+        const response = await post();
+        if (response.status!==410 || !cached) return response;
+        cached = null;
+        return post();
+      };
       let response = await send(extraFields);
       if (current !== revision.current) return;
       if (response.status === 409 && extraFields.operator) {
@@ -407,7 +423,7 @@ function App() {
     } catch (requestError) {
       if (current === revision.current) setError(requestError.message);
     } finally {
-      if (current === revision.current) setIsWorking("");
+      if (current === revision.current) {setIsWorking(""); setProgress(null);}
     }
   }
 
@@ -415,12 +431,13 @@ function App() {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function buildFormData(extraFields = {}) {
+  function buildFormData(extraFields = {},cached) {
     const formData = new FormData();
     formData.append("historyQueue","true");
-    files.forEach((item) => formData.append("files", item.file));
+    if (cached) formData.append("batchId",cached);
+    else files.forEach(item=>formData.append("files",item.file));
     if (packing) {
-      formData.append("files", sheet);
+      formData.append("split",String(split));
       formData.append("packing", "true");
       formData.append("includeReport", String(includeReport));
       if (analysis?.stores) {
@@ -428,7 +445,7 @@ function App() {
           analysis.stores.map(({id,name,marketplace}) => [id,{name,marketplace}])
         )));
       }
-    } else formData.append("rawZpl", rawZpl);
+    } else if (!cached) formData.append("rawZpl", rawZpl);
     formData.append("pageSize", settings.pageSize);
     formData.append("density", settings.density);
     formData.append("rotation", settings.rotation);
@@ -448,7 +465,7 @@ function App() {
   function clearAll() {
     setAudit(null);
     setIsDragging(false);
-    setSheet(null);
+    setOperator("");
     setFiles([]);
     setRawZpl("");
     setError("");
@@ -457,12 +474,12 @@ function App() {
   }
 
   function clearOutput() {
-    if (packing) {
-      revision.current++;
-      setIsWorking("");
-      setAudit(null);
-      setError("");
-    }
+    revision.current++;
+    setProgress(null);
+    setIsWorking("");
+    setAudit(null);
+    setError("");
+    setOperator("");
     setAnalysis(null);
     setPreviews([]);
     setSelectedPreview(null);
@@ -470,6 +487,7 @@ function App() {
   }
 
   function updateStore(id, field, value) {
+    setPreviews([]);
     setAnalysis(current => ({...current, stores:current.stores.map(store =>
       store.id === id ? {...store, [field]:value} : store)}));
     setResult(null);
@@ -496,35 +514,19 @@ function App() {
   }
 
   return (
-    <main className="page-shell">
+    <main className="page-shell central">
       <nav className="print-tabs" aria-label="Área de trabalho">
+        <img src={BRAND_LOGO} alt="JM Cosméticos"/>
         <button aria-pressed={workspace === "converter"} onClick={() => setWorkspace("converter")}><FileText size={18}/>Conversor</button>
         <button disabled={!!isWorking} aria-pressed={showSettings} onClick={() => setWorkspace("settings")}><Settings2 size={18}/>Configurações</button>
         <button disabled={!!isWorking} aria-pressed={showHistory} onClick={() => setWorkspace("history")}><History size={18}/>Histórico de impressões</button>
+        <button disabled={!!isWorking} onClick={logout}><LogOut size={17}/>Sair</button>
       </nav>
       {(backup.warning||backup.notice) && <div role="alert" className="history-warning">{backup.warning} {backup.notice}</div>}
-      {showHistory && <PrintHistory api={API_URL} logout={logout} backup={backup}/>}
+      {showHistory && <><PrintHistory api={API_URL} logout={logout} backup={backup}/>
+        <LocalPanel profile={profile} setProfile={setProfile} history={history} setHistory={setHistory}/></>}
       <section className="workspace" style={showHistory?{display:"none"}:undefined}>
-        <aside className="intro-panel">
-          <div className="brand-block">
-            <img src={BRAND_LOGO} alt="JM Cosméticos" />
-            <span>JM Logística</span>
-          </div>
-          <span className="eyebrow">Sistema interno</span>
-          <h1>ZPL para PDF profissional</h1>
-          <p>
-            Conversor privado da JM Cosméticos para etiquetas térmicas, listas de separação e
-            PDFs prontos para expedição.
-          </p>
-
-          <LocalPanel profile={profile} setProfile={setProfile} history={history} setHistory={setHistory} />
-          <button className="logout-button" onClick={logout} type="button">
-            <LogOut size={17} aria-hidden="true" />
-            Sair
-          </button>
-        </aside>
-
-        <section className="converter-panel" aria-label="Conversor de etiquetas ZPL para PDF">
+        <section aria-label="Conversor de etiquetas ZPL para PDF">
           {showSettings && (
             <>
               <SettingsPanel settings={savedSettings} template={template}
@@ -541,103 +543,38 @@ function App() {
           )}
           <div className="converter-content" hidden={showSettings}>
           <div className="batch-inputs" inert={converting}>
-          <div className="panel-header">
-            <div>
-              <strong>Entrada da conversão</strong>
-              <span>
-                {files.length || rawZpl.trim()
-                  ? `${files.length} arquivo(s), ${formatBytes(totalSize)}${rawZpl.trim() ? " + ZPL colado" : ""}`
-                  : "Envie arquivos ou cole o ZPL"}
-              </span>
+            <div className="central-title">
+              <h1>Central de impressão</h1>
+              {!hasInput && <button onClick={()=>setMode(mode==="upload"?"paste":"upload")}><FileText size={17}/>{mode==="upload"?"Colar ZPL":"Arquivos"}</button>}
+              <button disabled={!hasInput} onClick={clearAll}><Trash2 size={17}/>Limpar lotes</button>
             </div>
-            {(hasInput || sheet) && (
-              <button className="ghost-button" onClick={clearAll}>
-                <Trash2 size={17} aria-hidden="true" />
-                Limpar
-              </button>
-            )}
+            {mode==="upload" ? <DropZone {...{inputRef,isDragging,setIsDragging,selectFiles}}/> :
+              <textarea className="zpl-editor" placeholder="Cole o código ZPL" value={rawZpl} onChange={e=>{clearOutput();setRawZpl(e.target.value);}}/>}
+            {files.length>0 && <details open={!analysis}>
+              <summary>{files.length} arquivo(s) · {formatBytes(files.reduce((n,f)=>n+f.file.size,0))}</summary>
+              {files.map(item=><FileItem key={item.id} item={item} onRemove={()=>removeFile(item.id)}/>)}
+            </details>}
+            {packing && !ready && <p>Adicione as etiquetas deste lote.</p>}
           </div>
-
-          <div className="tabs" role="group" aria-label="Tipo de entrada">
-            <button disabled={!!isWorking} className={mode === "upload" ? "is-selected" : ""} onClick={() => {setMode("upload"); clearOutput(); setError("");}}>
-              <UploadCloud size={17} aria-hidden="true" />
-              Arquivo
-            </button>
-            <button disabled={!!isWorking} className={mode === "paste" ? "is-selected" : ""} onClick={() => {setMode("paste"); clearOutput(); setError("");}}>
-              <FileText size={17} aria-hidden="true" />
-              Colar ZPL
-            </button>
-            <button disabled={!!isWorking} className={packing ? "is-selected" : ""}
-              style={{gridColumn:"1 / -1"}} onClick={() => {if (!packing) {setMode("packing"); clearOutput(); setError("");}}}>
-              <FileText size={17} /> ZPL + Planilha de Empacotamento
-            </button>
-          </div>
-
-          {mode !== "paste" ? (
-            <UploadArea
-              inputRef={inputRef}
-              files={files}
-              isDragging={isDragging}
-              setIsDragging={setIsDragging}
-              selectFiles={selectFiles}
-              removeFile={removeFile}
-            />
-          ) : (
-            <textarea
-              className="zpl-editor"
-              value={rawZpl}
-              onChange={(event) => {
-                setRawZpl(event.target.value);
-                clearOutput();
-              }}
-              placeholder="Cole aqui o conteúdo ZPL iniciado por ^XA e finalizado por ^XZ"
-            />
-          )}
-
-          {packing && (
-            <section className="options-panel">
-              <label>Lista de empacotamento Shopee (.xlsx)
-                <input type="file" accept=".xlsx" disabled={!!isWorking} key={sheet ? "selected" : "empty"}
-                  hidden={!!sheet}
-                  onChange={event => {setSheet(event.target.files[0]); clearOutput(); setError("");}} />
-              </label>
-              {sheet && <FileItem item={{file:sheet}} onRemove={() => {setSheet(null); clearOutput();}} />}
-              <span>10 × 15 cm · Quantidade · Produto e variação · SKU</span>
-              <label style={{display:"flex",alignItems:"center",gap:8}}>
-                <input type="checkbox" checked={includeReport} disabled={!!isWorking}
-                  onChange={event => {setIncludeReport(event.target.checked); setResult(null);}} />
-                Incluir relatório de separação no final do PDF
-              </label>
-              {analysis?.stores?.map((store,i) => (
-                <div className="report-store" key={store.id}>
-                  <strong>Relatório {i+1} · {store.orders} pedido(s)</strong>
-                  {store.image ? <img src={store.image} alt="Remetente original" /> :
-                    <span>Remetente não reconhecido. Confira se há só uma loja no arquivo {store.source}.</span>}
-                  <label>Loja
-                    <input type="text" maxLength={60} value={store.name} disabled={!!isWorking}
-                      onChange={event => updateStore(store.id,"name",event.target.value)} />
-                  </label>
-                  <label>Marketplace
-                    <input type="text" maxLength={30} value={store.marketplace} disabled={!!isWorking}
-                      onChange={event => updateStore(store.id,"marketplace",event.target.value)} />
-                  </label>
-                </div>
-              ))}
-            </section>
-          )}
-
-          </div>
-          {error && <p className="message error">{error}</p>}
-
-          {packing && isWorking==="analyze" && <div role="status" className="audit waiting"><LoaderCircle size={18} className="spin"/> Conferindo lote…</div>}
-          {packing && audit && <AuditPanel audit={audit}/>}
-          {analysis && !packing && <AnalysisPanel analysis={analysis} />}
+          {error && <div className="message error" role="alert">{error} {ready && !isWorking && <button onClick={analyzeInput}>Conferir novamente</button>}</div>}
+          {isWorking && <div role="status" className="audit waiting"><LoaderCircle size={18} className="spin"/>
+            {converting?"Gerando PDF":isWorking==="preview"?"Preparando prévia":"Conferindo lote"}…
+            {progress && <><progress max={progress[1]} value={progress[0]}/> {progress.join(" / ")}</>}
+          </div>}
+          {packing && audit && audit.issues.length>0 && <AuditPanel audit={audit}/>}
+          {analysis && packing && audit && !audit.issues.length && <>
+            <BatchTable {...{analysis,sheets,labels,updateStore,previewInput,isWorking}} remove={ids=>{
+              if (window.confirm("Remover este lote e seus arquivos?")) {clearOutput();setFiles(files.filter(f=>!ids.includes(f.id)));}
+            }}/>
+            {(audit.repeats===null || audit.repeats?.length>0) && <AuditPanel audit={audit}/>}
+          </>}
+          {analysis && !packing && <AnalysisPanel analysis={analysis}/>}
 
           {previews.length > 0 && (
             <PreviewPanel
               previews={previews}
-              total={analysis?.labelsCount || previews.length}
-              limit={analysis?.previewLimit}
+              total={previewTotal || previews.length}
+              limit={previews.length}
               onSelect={setSelectedPreview}
             />
           )}
@@ -652,40 +589,17 @@ function App() {
                 </span>
               </div>
               <a className="download-button" href={result.url} download={result.name}>
-                <ArrowDownToLine size={18} aria-hidden="true" /> Baixar PDF
+                <ArrowDownToLine size={18}/> Baixar {result.name.endsWith(".zip")?"ZIP":"PDF"}
               </a>
             </div>
           )}
 
-          <div className="actions">
-            <button className="secondary-button" onClick={analyzeInput} disabled={!!isWorking || !hasInput || (packing && !sheet)}>
-              {isWorking === "analyze" ? <LoaderCircle className="spin" size={19} /> : <SlidersHorizontal size={19} />}
-              Analisar
-            </button>
-            <button className="secondary-button" onClick={previewInput} disabled={!!isWorking || !hasInput || blocked}>
-              {isWorking === "preview" ? <LoaderCircle className="spin" size={19} /> : <Eye size={19} />}
-              Pré-visualizar
-            </button>
-            <button className="primary-button" onClick={() => setPrintRequest({})} disabled={!!isWorking || !hasInput || blocked}>
-              {isWorking === "convert" ? (
-                <>
-                  <LoaderCircle className="spin" size={20} aria-hidden="true" />
-                  Convertendo
-                </>
-              ) : (
-                <>
-                  <ArrowDownToLine size={20} aria-hidden="true" />
-                  Gerar PDF
-                </>
-              )}
-            </button>
-          </div>
+          <PrintOptions {...{operator,setOperator,packing,includeReport,setIncludeReport,split,setSplit,isWorking,blocked}}
+            names={loadStored("jm-operators",["JOÃO","PEDRO","MILLER","RODRIGO"])}
+            edit={()=>setPrintRequest({manage:true})} preview={()=>previewInput()} generate={()=>convertInput(operator)}/>
           </div>
         </section>
       </section>
-
-      <TrustSections />
-
       {selectedPreview && (
         <PreviewModal
           preview={selectedPreview}
@@ -694,10 +608,10 @@ function App() {
           onDownload={() => setPrintRequest({preview:selectedPreview})}
         />
       )}
-      {printRequest && <OperatorDialog onCancel={() => setPrintRequest(null)} onConfirm={operator => {
+      {printRequest && <OperatorDialog manage={printRequest.manage} onCancel={() => setPrintRequest(null)} onConfirm={operator => {
         setPrintRequest(null);
         if (printRequest.preview) convertSinglePreview(printRequest.preview, operator);
-        else convertInput(operator);
+        else setOperator(operator);
       }} />}
     </main>
   );
@@ -776,53 +690,6 @@ function LoginScreen({ onLogin, error }) {
         </p>
       </section>
     </main>
-  );
-}
-
-function UploadArea({ inputRef, files, isDragging, setIsDragging, selectFiles, removeFile }) {
-  return (
-    <>
-      <div
-        className={`dropzone ${isDragging ? "is-dragging" : ""}`}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setIsDragging(true);
-        }}
-        onDragLeave={() => setIsDragging(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setIsDragging(false);
-          selectFiles(event.dataTransfer.files);
-        }}
-        onClick={() => inputRef.current?.click()}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") inputRef.current?.click();
-        }}
-      >
-        <input
-          ref={inputRef}
-          type="file"
-          accept=".zpl,.txt,.zip"
-          multiple
-          onChange={(event) => selectFiles(event.target.files)}
-        />
-        <div className="upload-icon">
-          <UploadCloud size={34} aria-hidden="true" />
-        </div>
-        <strong>Arraste arquivos aqui</strong>
-        <span>ou clique para adicionar .zpl, .txt e .zip</span>
-      </div>
-
-      {files.length > 0 && (
-        <div className="file-list" aria-label="Arquivos selecionados">
-          {files.map((item) => (
-            <FileItem key={item.id} item={item} onRemove={() => removeFile(item.id)} />
-          ))}
-        </div>
-      )}
-    </>
   );
 }
 
@@ -1024,7 +891,7 @@ function AuditPanel({audit}) {
       <p>Sem pedido: {audit.missingRows} · Sem etiqueta: {audit.missingLabels} · Etiquetas repetidas: {audit.duplicates}</p>
       <ol>{issues.map((item,i)=><li key={i}>
         <strong>{item.reason}</strong>
-        <div>{[item.number && "Etiqueta "+item.number,item.row && "Linha "+item.row,
+        <div>{[item.number && "Etiqueta "+item.number,item.sheetIndex!=null && "Planilha "+(item.sheetIndex+1),item.row && "Linha "+item.row,
           item.orderId && "Pedido "+item.orderId,item.tracking].filter(Boolean).join(" · ")}</div>
       </li>)}</ol>
       {excel && url ? <a download="inconsistencias.xlsx" href={url}>
@@ -1184,7 +1051,7 @@ function PreviewModal({ preview, isGenerating, onClose, onDownload }) {
   );
 }
 
-function OperatorDialog({onCancel, onConfirm}) {
+function OperatorDialog({onCancel, onConfirm, manage}) {
   const dialog = useRef(null);
   const [names, setNames] = useState(() => loadStored("jm-operators", ["JOÃO","PEDRO","MILLER","RODRIGO"]));
   const [selected, select] = useState("");
@@ -1249,7 +1116,7 @@ function OperatorDialog({onCancel, onConfirm}) {
         </div>)}
       </div>
       <button className="ghost-button" onClick={() => changeEditor("")}><Plus size={17}/>Novo operador</button>
-      <button className="primary-button" disabled={!selected} onClick={() => onConfirm(selected)}>Confirmar e gerar PDF</button>
+      <button className="primary-button" disabled={!selected} onClick={() => onConfirm(selected)}>{manage?"Selecionar operador":"Confirmar e gerar PDF"}</button>
     </>}
     {error && <p role="alert">{error}</p>}
   </dialog>;
@@ -1290,43 +1157,6 @@ function LocalPanel({ profile, setProfile, history, setHistory }) {
           </button>
         </div>
       )}
-    </section>
-  );
-}
-
-function TrustSections() {
-  return (
-    <section className="trust-layout">
-      <article>
-        <ShieldCheck size={22} aria-hidden="true" />
-        <div>
-          <strong>Privacidade</strong>
-          <p>
-            O histórico compartilhado registra operador, data, hora, loja, marketplace, IDs,
-            rastreios e totais. Não armazena arquivos, endereços ou imagens das etiquetas.
-          </p>
-        </div>
-      </article>
-      <article>
-        <LockKeyhole size={22} aria-hidden="true" />
-        <div>
-          <strong>Uso profissional</strong>
-          <p>
-            O conversor suporta etiquetas de marketplaces, transportadoras e sistemas ERP que geram
-            ZPL padrão.
-          </p>
-        </div>
-      </article>
-      <article>
-        <FileText size={22} aria-hidden="true" />
-        <div>
-          <strong>Perguntas rápidas</strong>
-          <p>
-            Use 203 dpi para impressoras térmicas comuns. Se a etiqueta cortar, teste encaixar,
-            margem maior ou rotação.
-          </p>
-        </div>
-      </article>
     </section>
   );
 }

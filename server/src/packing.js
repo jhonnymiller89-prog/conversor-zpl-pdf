@@ -146,7 +146,7 @@ function printableItems(entry) {
   });
 }
 
-export function attachPacking(labels, buffer, decode, identify) {
+function sheetRows(buffer, sheetIndex) {
   let rows;
   try { rows = readRows(buffer); }
   catch (e) { if (e.publicMessage) throw e; fail("Não foi possível ler a planilha. Use o Excel original (.xlsx)."); }
@@ -154,24 +154,32 @@ export function attachPacking(labels, buffer, decode, identify) {
   const key = name => Object.keys(header).find(k => header[k] === name);
   const track = key("tracking_number"), info = key("product_info");
   if (!track || !info || !rows.length) fail("A planilha precisa de tracking_number e product_info preenchidos.");
+  const idKey = key("order_sn");
+  return rows.map(row => ({sheetIndex,line:row.line,track:row[track],info:row[info],id:row[idKey]}));
+}
+
+export async function attachPacking(labels, buffers, decode, identify, onProgress, readCodes=trackingCodes) {
+  const rows = (Array.isArray(buffers) ? buffers : [buffers]).flatMap(sheetRows);
   const audit = {labels:labels.length, rows:rows.length, matched:0, duplicates:0,
     missingRows:0, missingLabels:0, issues:[]};
   const orders = new Map();
-  const idKey = key("order_sn");
+  const ids = new Set();
   function issue(reason, code, number, order) {
-    audit.issues.push({reason, tracking:code, number, row:order?.row, orderId:order?.orderId});
+    audit.issues.push({reason, tracking:code, number, row:order?.row, orderId:order?.orderId,sheetIndex:order?.sheetIndex});
   }
   for (const [i,row] of rows.entries()) {
     // Retire Perto de Você appends a second identifier only in the spreadsheet.
-    const code = row[track]?.trim().replace(/^(BR\d{12}[A-Z])SPXLM\d{8}$/, "$1");
-    const order = {row:row.line || i+2, orderId:row[idKey]?.trim() || ""};
+    const code = row.track?.trim().replace(/^(BR\d{12}[A-Z])SPXLM\d{8}$/, "$1");
+    const order = {row:row.line || i+2, orderId:row.id?.trim() || "",sheetIndex:row.sheetIndex};
+    if (order.orderId && ids.has(order.orderId)) issue("Pedido repetido",code,null,order);
+    ids.add(order.orderId);
     if (!code) issue("Rastreio ausente na planilha", "", null, order);
     else if (orders.has(code)) {
       const first = orders.get(code);
       issue("Rastreio repetido na planilha (linha " + first.row + ")", code, null, order);
       first.ambiguous = true;
     } else orders.set(code, order);
-    try { order.items = products(row[info] || ""); }
+    try { order.items = products(row.info || ""); }
     catch (error) {
       if (!error.publicMessage) throw error;
       issue(error.publicMessage, code, null, order);
@@ -180,9 +188,13 @@ export function attachPacking(labels, buffer, decode, identify) {
   const entries = [];
   const seen = new Map();
   for (const [index, label] of labels.entries()) {
+    if (index % 8 === 0) {
+      onProgress?.(index, labels.length);
+      await new Promise(resolve=>setImmediate(resolve));
+    }
     const number = index + 1;
     const image = decode(label.zpl);
-    const codes = trackingCodes(image);
+    const codes = readCodes(image);
     if (!codes.length) {
       issue("Rastreio ilegível na etiqueta", "", number);
       continue;
@@ -212,10 +224,12 @@ export function attachPacking(labels, buffer, decode, identify) {
     audit.matched++;
     const {items,orderId} = order;
     label.history = {items,orderId,tracking:code};
+    label.sheetIndex = order.sheetIndex;
     label.storeId = identify(image, label);
     entries.push({label, items});
     label.productFooter = null;
   }
+  onProgress?.(labels.length,labels.length);
   for (const [code,order] of orders) if (!seen.has(code)) {
     audit.missingLabels++;
     issue("Pedido sem etiqueta", code, null, order);

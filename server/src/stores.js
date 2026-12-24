@@ -34,6 +34,18 @@ export function identifyStore(samples, image, source) {
   return id;
 }
 
+export function validateStore(store) {
+  for (const field of ["name", "marketplace"]) {
+    const value = store[field];
+    if (typeof value !== "string" || value.length > (field === "name" ? 60 : 30) || /[\r\n]/.test(value)) {
+      const message = "Confira o nome da loja e o marketplace.";
+      throw Object.assign(new Error(message), {statusCode:400, publicMessage:message});
+    }
+    store[field] = value.trim();
+  }
+  return store;
+}
+
 export async function readStores(samples, overrides) {
   const result = [];
   let worker;
@@ -54,15 +66,7 @@ export async function readStores(samples, overrides) {
           if (data.confidence >= 70) store.name = data.text.trim();
         }
       }
-      for (const field of ["name", "marketplace"]) {
-        const value = store[field];
-        if (typeof value !== "string" || value.length > (field === "name" ? 60 : 30) || /[\r\n]/.test(value)) {
-          const message = "Confira o nome da loja e o marketplace.";
-          throw Object.assign(new Error(message), {statusCode:400, publicMessage:message});
-        }
-        store[field] = value.trim();
-      }
-      result.push(store);
+      result.push(validateStore(store));
     }
   } finally {
     await worker?.terminate();

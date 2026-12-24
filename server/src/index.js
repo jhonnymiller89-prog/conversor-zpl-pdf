@@ -2,7 +2,7 @@ import AdmZip from "adm-zip";
 import { attachPacking, auditExcel, drawPacking, layoutPacking, tracking } from "./packing.js";
 import { registerHistory, checkHistory, saveHistory, previousPrints } from "./history.js";
 import { drawReport } from "./report.js";
-import { identifyStore, readStores } from "./stores.js";
+import { identifyStore, readStores, validateStore } from "./stores.js";
 import cors from "cors";
 import express from "express";
 import multer from "multer";
@@ -89,7 +89,7 @@ let ocrWorkerPromise = null;
 const conversionJobs = new Map();
 
 app.use(cors({ origin: process.env.CLIENT_ORIGIN || "http://localhost:5173", credentials: true,
-  exposedHeaders:["X-History-Length","X-History-Unchecked","X-Label-Count","X-Page-Size","X-Source-Count"] }));
+  exposedHeaders:["X-Archive","X-History-Length","X-History-Unchecked","X-Label-Count","X-Page-Size","X-Source-Count"] }));
 app.use(express.json({ limit: "2mb" }));
 
 app.get("/api/health", (_req, res) => {
@@ -132,7 +132,21 @@ app.post("/api/auth/logout", (_req, res) => {
 app.use("/api", requireAuth);
 registerHistory(app,sendError);
 
+const checks = new Map();
+app.get("/api/analyze/:id",(req,res)=>{
+  const check = checks.get(req.params.id);
+  res.set("Cache-Control","no-store");
+  res.json(check?.owner===signValue(req.headers.cookie) ? check.progress : null);
+});
+
 app.post("/api/analyze", upload.array("files", 20), async (req, res) => {
+  const id = req.body.checkId;
+  if (typeof id==="string" && /^[a-f0-9-]{36}$/.test(id)) {
+    const check = {owner:signValue(req.headers.cookie),progress:null};
+    checks.set(id,check);
+    res.once("close",()=>checks.delete(id));
+    req.onProgress = (done,total)=>{check.progress=[done,total];};
+  }
   try {
     const payload = await buildLabelPayload(req);
     if (payload.audit) payload.audit.repeats = await previousPrints(payload).catch(()=>null);
@@ -153,11 +167,13 @@ app.post("/api/preview", upload.array("files", 20), async (req, res) => {
     const settings = getConversionSettings(req.body);
     const payload = await buildLabelPayload(req);
     const previewLimit = getPreviewLimit(payload.labels);
-    const labelsToPreview = payload.labels.slice(0, previewLimit);
+    const selection = payload.labels.filter(l=>req.body.previewSheet == null ||
+      l.sheetIndex === Number(req.body.previewSheet));
+    const labelsToPreview = selection.slice(0, previewLimit);
     const previews = [];
 
-    for (let globalIndex = 0; globalIndex < labelsToPreview.length; globalIndex += 1) {
-      const label = labelsToPreview[globalIndex];
+    for (const label of labelsToPreview) {
+      const globalIndex = payload.labels.indexOf(label);
       const pngBytes = await renderZplToPng(label.zpl, settings);
       const footerPngBytes = label.productFooterZpl ? await renderZplToPng(label.productFooterZpl, settings) : null;
       const shouldUseEmbeddedFooter = hasEmbeddedZplGraphic(label.productFooterZpl);
@@ -170,6 +186,7 @@ app.post("/api/preview", upload.array("files", 20), async (req, res) => {
 
       previews.push({
         packing: label.packing,
+        sheetIndex: label.sheetIndex,
         globalIndex,
         sourceName: label.sourceName,
         index: label.index,
@@ -184,6 +201,7 @@ app.post("/api/preview", upload.array("files", 20), async (req, res) => {
     res.json({
       ...toAnalysis(payload),
       previewLimit,
+      previewTotal:selection.length,
       previews
     });
   } catch (error) {
@@ -223,6 +241,7 @@ app.get("/api/convert-jobs/:jobId", (req, res) => {
 
   res.json({
     status: job.status,
+    completed: job.payload.completed || 0,
     labelsCount: job.labelsCount,
     error: job.error || null
   });
@@ -319,7 +338,21 @@ function operatorCaption(operator, now) {
 
 async function createPdfBytes(payload, settings) {
   const now = new Date();
-  const bytes = await renderPdf(payload, settings, now);
+  let bytes;
+  if (payload.split && payload.stores.length > 1) {
+    const zip = new AdmZip();
+    for (const [i,store] of payload.stores.entries()) {
+      const labels = payload.labels.filter(label => label.storeId === store.id);
+      const groups = layoutPacking(labels,labels.map(label=>({label,items:label.history.items})));
+      const part = {...payload,labels,stores:[store],report:payload.report ? groups : null};
+      zip.addFile(`${i+1}-${store.name.replace(/[^\p{L}\d_-]+/gu,"-")}.pdf`,await renderPdf(part,settings,now));
+      payload.completed = (payload.completed || 0) + labels.length;
+      const record = payload.records.find(r=>r.store===store.name && r.market===store.marketplace);
+      const byOrder = new Map(record.orders.map(o=>[o.tracking,o]));
+      record.orders = labels.map((l,index)=>({...byOrder.get(l.history.tracking),page:index+1,group:l.history.group}));
+    }
+    bytes = zip.toBuffer();
+  } else bytes = await renderPdf(payload, settings, now);
   await saveHistory(payload, now);
   return bytes;
 }
@@ -387,6 +420,7 @@ async function createStreamedPdfBytes(payload, settings, caption, now) {
           doc.fontSize(Math.min(OP_SIZE, settings.pdfHeight * 0.55 / doc.widthOfString(caption)));
           doc.text(caption, -doc.widthOfString(caption)/2, -doc.currentLineHeight()/2, {lineBreak:false});
           doc.restore();
+          payload.completed = (payload.completed || 0) + 1;
         }
 
         if (payload.report) {
@@ -437,11 +471,12 @@ function decodePngSize(imageBytes) {
 
 function sendPdf(res, pdfBytes, payload, settings) {
   const safeBaseName = payload.baseName.replace(/[^\w.-]+/g, "-");
-
-  res.setHeader("Content-Type", "application/pdf");
+  const archive = payload.split && payload.stores.length > 1;
+  res.setHeader("Content-Type", archive ? "application/zip" : "application/pdf");
+  if (archive) res.setHeader("X-Archive","zip");
   res.setHeader(
     "Content-Disposition",
-    `attachment; filename="${safeBaseName || "etiquetas"}-${settings.pageSize}.pdf"`
+    `attachment; filename="${safeBaseName || "etiquetas"}-${settings.pageSize}.${archive?"zip":"pdf"}"`
   );
   res.setHeader("X-Label-Count", String(payload.labels.length));
   res.setHeader("X-Source-Count", String(payload.sources.length));
@@ -552,6 +587,22 @@ app.get("*", (_req, res) => {
   res.sendFile(path.join(clientDistPath, "index.html"));
 });
 
+// Short-lived, session-bound source data. Never cache print approval or history checks.
+const prepared = new Map();
+function remember(req, input) {
+  const size = input.sources.reduce((sum,s)=>sum+s.content.length,0);
+  if (size > 12_000_000) return;
+  const key = randomUUID();
+  prepared.set(key,{input,size,owner:signValue(req.headers.cookie)});
+  let total = 0;
+  for (const [id,item] of [...prepared].reverse()) {
+    total += item.size;
+    if (total > 24_000_000 || prepared.size > 8 && id === prepared.keys().next().value) prepared.delete(id);
+  }
+  setTimeout(()=>prepared.delete(key), 10*60_000).unref();
+  return key;
+}
+
 async function buildLabelPayload(req) {
   let operator;
   if (req.path === "/api/convert" || req.path === "/api/convert-label") {
@@ -563,16 +614,26 @@ async function buildLabelPayload(req) {
   }
   const options = getPayloadOptions(req.body);
   const packing = req.body?.packing === "true";
-  const files = [...(req.files || [])];
-  const sheet = packing && files.pop();
+  if (req.body.batchId) {
+    const cached = prepared.get(req.body.batchId);
+    if (!cached || cached.owner !== signValue(req.headers.cookie) || cached.input.packing !== packing) {
+      throw Object.assign(new Error(),{statusCode:410,publicMessage:"Lote expirado. Confira novamente."});
+    }
+    return compose(req,cached.input,operator,req.body.batchId);
+  }
+  const files = [], sheets = [];
+  for (const file of req.files || []) {
+    if (packing && /\.xlsx$/i.test(file.originalname)) sheets.push(file.buffer);
+    else files.push(file);
+  }
   if (packing) {
     options.mergePackingList = false;
-    if (!sheet || !/\.xlsx$/i.test(sheet.originalname)) {
+    if (!sheets.length) {
       throw Object.assign(new Error(), {statusCode:400, publicMessage:"Selecione a planilha .xlsx."});
     }
   }
   const sources = [
-    ...files.flatMap(extractSources),
+    ...files.flatMap((file,fileIndex)=>extractSources(file).map(source=>({...source,fileIndex}))),
     ...extractRawZplSources(req.body?.rawZpl)
   ];
 
@@ -585,7 +646,10 @@ async function buildLabelPayload(req) {
 
   const labels = sources.flatMap((source, sourceIndex) => {
     const printable = normalizeSourceLabels(source, options);
-    if (packing) for (const label of printable) label.sourceIndex = sourceIndex;
+    for (const label of printable) {
+      label.sourceIndex = sourceIndex;
+      label.fileIndex = source.fileIndex;
+    }
     source.labelsCount = printable.length;
     return printable;
   });
@@ -598,9 +662,12 @@ async function buildLabelPayload(req) {
   }
 
   const samples = new Map();
-  const pack = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic,
-    (image, label) => identifyStore(samples, image, (label.sourceIndex+1) + ". " + label.sourceName)) : null;
-  if (operator && !packing) {
+  const pack = packing ? await attachPacking(labels, sheets, decodeEmbeddedZplGraphic,
+    (image, label) => identifyStore(samples, image, (label.sourceIndex+1) + ". " + label.sourceName),req.onProgress) : null;
+  if (!packing && new Set(labels.map(l=>l.zpl)).size !== labels.length) {
+    throw Object.assign(new Error(),{statusCode:422,publicMessage:"Etiqueta repetida no lote. Confira os arquivos."});
+  }
+  if (!packing && (operator || req.path === "/api/analyze")) {
     for (const label of labels) {
       const image = decodeEmbeddedZplGraphic(label.zpl);
       if (image) label.storeId = identifyStore(samples,image,label.sourceName);
@@ -610,7 +677,18 @@ async function buildLabelPayload(req) {
       };
     }
   }
-  let stores = samples.size ? await readStores(samples, JSON.parse(req.body.stores || "{}")) : [];
+  const stores = samples.size ? await readStores(samples, JSON.parse(req.body.stores || "{}")) : [];
+  const input = {packing,labels,sources,stores,audit:pack?.audit};
+  const batchId = req.path === "/api/analyze" ? remember(req,input) : undefined;
+  return compose(req,input,operator,batchId);
+}
+
+function compose(req,input,operator,batchId) {
+  const {sources,packing:pack} = input;
+  const labels = input.labels.map(l=>({...l,history:l.history && {...l.history}}));
+  const fields = JSON.parse(req.body.stores || "{}");
+  let stores = input.stores.map(s=>validateStore({...s,name:fields[s.id]?.name ?? s.name,
+    marketplace:fields[s.id]?.marketplace ?? s.marketplace}));
   if (pack) {
     // Keep preview and individual downloads in the same order as the full PDF.
     const byName = new Map();
@@ -630,9 +708,10 @@ async function buildLabelPayload(req) {
     if (operator) stores = uniqueStores;
     for (const label of labels) label.storeId = aliases.get(label.storeId) ?? label.storeId;
   }
-  const groups = pack && layoutPacking(labels, pack.entries);
+  const groups = pack && layoutPacking(labels, labels.map(label=>({label,items:label.history.items})));
+  const split = pack && req.path === "/api/convert" && req.body.split === "true";
   const report = req.body?.includeReport === "false" || req.path === "/api/convert-label" ? null : groups;
-  if (report && req.path === "/api/convert" && stores.some(s => !s.name || !s.marketplace)) {
+  if ((report || split) && req.path === "/api/convert" && stores.some(s => !s.name || !s.marketplace)) {
     const message = "Clique em Analisar e confirme a loja e o marketplace de cada origem antes de gerar o relatório.";
     throw Object.assign(new Error(message), {statusCode:400, publicMessage:message});
   }
@@ -642,7 +721,8 @@ async function buildLabelPayload(req) {
       : "etiquetas-convertidas";
 
   return {
-    audit:pack?.audit,
+    audit:input.audit && {...input.audit}, batchId, split,
+    links:input.labels.map(({fileIndex,sheetIndex,storeId})=>({fileIndex,sheetIndex,storeId})),
     baseName,
     report, stores, operator, confirmed:req.body.confirmReprint === "true",queue:req.body.historyQueue==="true",
     labels,
@@ -659,6 +739,7 @@ function getPayloadOptions(body) {
 
 function toAnalysis(payload) {
   return {
+    batchId:payload.batchId, links:payload.links,
     audit:payload.audit,
     stores: payload.stores,
     labelsCount: payload.labels.length,
