@@ -1,5 +1,5 @@
 import AdmZip from "adm-zip";
-import { attachPacking, auditExcel, drawPacking, tracking } from "./packing.js";
+import { attachPacking, auditExcel, drawPacking, layoutPacking, tracking } from "./packing.js";
 import { registerHistory, checkHistory, saveHistory, previousPrints } from "./history.js";
 import { drawReport } from "./report.js";
 import { identifyStore, readStores } from "./stores.js";
@@ -600,8 +600,6 @@ async function buildLabelPayload(req) {
   const samples = new Map();
   const pack = packing ? attachPacking(labels, sheet.buffer, decodeEmbeddedZplGraphic,
     (image, label) => identifyStore(samples, image, (label.sourceIndex+1) + ". " + label.sourceName)) : null;
-  const groups = pack?.groups;
-  const report = req.body?.includeReport === "false" || req.path === "/api/convert-label" ? null : groups;
   if (operator && !packing) {
     for (const label of labels) {
       const image = decodeEmbeddedZplGraphic(label.zpl);
@@ -612,7 +610,28 @@ async function buildLabelPayload(req) {
       };
     }
   }
-  const stores = samples.size ? await readStores(samples, JSON.parse(req.body.stores || "{}")) : [];
+  let stores = samples.size ? await readStores(samples, JSON.parse(req.body.stores || "{}")) : [];
+  if (pack) {
+    // Keep preview and individual downloads in the same order as the full PDF.
+    const byName = new Map();
+    const aliases = new Map();
+    const uniqueStores = stores.filter(store => {
+      if (!store.name || !store.marketplace) return true;
+      const key = JSON.stringify([store.name, store.marketplace]);
+      const first = byName.get(key);
+      if (!first) {
+        byName.set(key, store);
+        return true;
+      }
+      if (operator) first.orders += store.orders;
+      aliases.set(store.id, first.id);
+      return false;
+    });
+    if (operator) stores = uniqueStores;
+    for (const label of labels) label.storeId = aliases.get(label.storeId) ?? label.storeId;
+  }
+  const groups = pack && layoutPacking(labels, pack.entries);
+  const report = req.body?.includeReport === "false" || req.path === "/api/convert-label" ? null : groups;
   if (report && req.path === "/api/convert" && stores.some(s => !s.name || !s.marketplace)) {
     const message = "Clique em Analisar e confirme a loja e o marketplace de cada origem antes de gerar o relatório.";
     throw Object.assign(new Error(message), {statusCode:400, publicMessage:message});

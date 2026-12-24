@@ -21,8 +21,13 @@ export function identifyStore(samples, image, source) {
     "20c0f8e23513000ff4e2429e14fd53fed791a6d97aa10aae3f4b5c7ef46aa9f1";
   const known = fits && hash(crop(image,32,832,145,23)) ===
     "1f905303a42294f3aeb97eab136fed54240dbfe10709c90e470fbbfa20b039db";
-  const pixels = known ? crop(image,30,858,470,36) : null;
-  const marketplace = shopee ? "Shopee" : "";
+  // Shopee Express / SEDEX has a different logo and REMETENTE banner.
+  const sedex = fits && !known && hash(crop(image,205,84,150,80)) ===
+    "06f1ceadc8436c078acd031b895151166d083d13842766f1c776d1502599810f" &&
+    hash(crop(image,20,666,140,26)) ===
+    "945d98449d391e4297f57519867c614f0f970ac4816d40c4307528db043336db";
+  const pixels = known ? crop(image,30,858,470,36) : sedex ? crop(image,12,696,470,36) : null;
+  const marketplace = shopee || sedex ? "Shopee" : "";
   const id = hash(marketplace + ":" + (pixels ? hash(pixels) : "arquivo:" + source));
   if (!samples.has(id)) samples.set(id, {id, marketplace, pixels, source, orders:0});
   samples.get(id).orders++;

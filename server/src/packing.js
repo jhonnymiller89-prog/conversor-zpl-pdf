@@ -50,8 +50,8 @@ export function products(info) {
   });
 }
 
-export function tracking(image) {
-  if (!image) return null;
+function trackingCodes(image) {
+  if (!image) return [];
   const {width, height, gray} = image;
   const reader = new barcode.Code128Reader();
   const codes = new Set();
@@ -60,10 +60,16 @@ export function tracking(image) {
     for (let x = 0; x < width; x++) if (!gray[y * width + x]) row.set(x);
     try {
       const code = reader.decodeRow(y, row).getText();
-      if (/^BR[A-Z0-9]{10,20}$/.test(code)) codes.add(code);
+      if (/^(?:BR[A-Z0-9]{10,20}|AE\d{9}BR)$/.test(code)) codes.add(code);
     } catch { /* Most scan lines contain no barcode. */ }
   }
-  return codes.size === 1 ? [...codes][0] : null;
+  return [...codes];
+}
+
+export function tracking(image) {
+  // Keep the original history key for conversions without a spreadsheet.
+  const codes = trackingCodes(image).filter(code => code.startsWith("BR"));
+  return codes.length === 1 ? codes[0] : null;
 }
 
 function packingGroups(entries) {
@@ -171,18 +177,23 @@ export function attachPacking(labels, buffer, decode, identify) {
       issue(error.publicMessage, code, null, order);
     }
   }
-  const metrics = new PDFDocument({autoFirstPage:false});
   const entries = [];
   const seen = new Map();
   for (const [index, label] of labels.entries()) {
     const number = index + 1;
     const image = decode(label.zpl);
-    const code = tracking(image);
-    const order = orders.get(code);
-    if (!code) {
+    const codes = trackingCodes(image);
+    if (!codes.length) {
       issue("Rastreio ilegível na etiqueta", "", number);
       continue;
     }
+    const matches = codes.filter(code => orders.has(code));
+    if (matches.length > 1) {
+      issue("Mais de um rastreio da etiqueta consta na planilha", matches.join(" / "), number);
+      continue;
+    }
+    const code = matches[0] ?? codes.join(" / ");
+    const order = orders.get(matches[0]);
     if (seen.has(code)) {
       audit.duplicates++;
       issue("Etiqueta repetida (original nº " + seen.get(code) + ")", code, number, order);
@@ -213,6 +224,11 @@ export function attachPacking(labels, buffer, decode, identify) {
     const message = "Lote incompatível. Corrija os arquivos para liberar a impressão.";
     throw Object.assign(new Error(message), {statusCode:422, publicMessage:message, audit});
   }
+  return {entries, audit};
+}
+
+export function layoutPacking(labels, entries) {
+  const metrics = new PDFDocument({autoFirstPage:false});
   const groups = [];
   packingOrder(entries).forEach((entry, index) => {
     const items = printableItems(entry);
@@ -226,7 +242,7 @@ export function attachPacking(labels, buffer, decode, identify) {
     labels[index] = label;
     label.index = index + 1;
   });
-  return {groups, audit};
+  return groups;
 }
 
 export async function auditExcel(issues) {
